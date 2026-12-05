@@ -6,11 +6,12 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+use bitcoin::hashes::Hash as _;
 use fallible_iterator::FallibleIterator;
 use futures::{StreamExt as _, channel::mpsc};
 use hashlink::LinkedHashMap;
 use quinn::SendStream;
-use sneed::EnvError;
+use sneed::{EnvError, RoTxn};
 use thunder_types::Block;
 
 use crate::{
@@ -18,7 +19,7 @@ use crate::{
     net::peer::{
         BanReason, Connection, ConnectionContext, Info, MIN_PEER_VERSION,
         PeerState, PeerStateId, Request, TipInfo,
-        error::{Error, blocking_task},
+        error::{self, Error, blocking_task},
         mailbox::{
             self, BlockingTaskFn, ForwardResponseItem, ForwardResponseResult,
             InternalMessage, MailboxItem,
@@ -27,10 +28,10 @@ use crate::{
         request_queue,
     },
     types::{
-        AuthorizedTransaction, BlockHash, BmmResult, Header, Tip, VERSION,
-        Version,
+        AuthorizedTransaction, BlockHash, BmmResult, Header,
+        NonZeroBitcoinBlockHash, Tip, VERSION, Version,
     },
-    util::{ErrorChain, join_set},
+    util::join_set,
 };
 
 /// Maximum number of peer states retained per connection.
@@ -39,6 +40,107 @@ use crate::{
 /// contents of its own heartbeats, so it can produce an unlimited number of
 /// distinct peer states; the cache must therefore be bounded.
 const MAX_PEER_STATES: usize = 256;
+
+/// Maximum number of heartbeats with a peer mainchain tip outside our
+/// mainchain tip's ancestry while our own mainchain tip stays unchanged,
+/// before disconnecting the peer without reconnecting.
+const MAX_UNKNOWN_MAINCHAIN_TIP_HEARTBEATS: usize = 16;
+
+type PeerStateChanged = bool;
+
+/// Mutable per-connection state owned by [`ConnectionTask::run`].
+#[derive(Debug)]
+struct TaskState {
+    /// Current peer state
+    peer_state: Option<PeerStateId>,
+    /// Known peer states, bounded to [`MAX_PEER_STATES`]
+    peer_states: LinkedHashMap<PeerStateId, PeerState>,
+    /// Local mainchain tip last observed on this connection
+    local_mainchain_tip: bitcoin::BlockHash,
+    /// Heartbeats received with a peer mainchain tip outside
+    /// `local_mainchain_tip`'s ancestry while `local_mainchain_tip` stayed
+    /// unchanged (not necessarily consecutive)
+    unknown_mainchain_tip_heartbeats: usize,
+}
+
+impl Default for TaskState {
+    fn default() -> Self {
+        Self {
+            peer_state: None,
+            peer_states: LinkedHashMap::new(),
+            local_mainchain_tip: bitcoin::BlockHash::all_zeros(),
+            unknown_mainchain_tip_heartbeats: 0,
+        }
+    }
+}
+
+impl TaskState {
+    /// Update the local mainchain tip, resetting the unknown peer tip counter
+    /// if the local tip has changed (indicating we may be syncing toward the
+    /// peer).
+    fn update_local_tip(&mut self, local_tip: bitcoin::BlockHash) {
+        if self.local_mainchain_tip != local_tip {
+            self.local_mainchain_tip = local_tip;
+            self.unknown_mainchain_tip_heartbeats = 0;
+        }
+    }
+
+    /// Validate a peer's state against our local mainchain tip ancestry and
+    /// cache it if valid, evicting the least recently received states if the
+    /// cache is full. Returns whether the peer state changed.
+    fn handle_peer_state(
+        &mut self,
+        rotxn: &RoTxn,
+        archive: &archive::Archive,
+        peer_state: PeerState,
+    ) -> Result<PeerStateChanged, error::task::HandlePeerState> {
+        if let Some(peer_tip_info) = peer_state.tip_info {
+            let peer_main_tip = peer_tip_info.tip.main_block_hash;
+            let local_main_tip = archive
+                .side_tips()
+                .get_mainchain_tip(rotxn)
+                .map_err(archive::Error::from)?
+                .block_hash();
+            self.update_local_tip(local_main_tip);
+            let Some(local_main_tip) =
+                NonZeroBitcoinBlockHash::new(local_main_tip)
+            else {
+                return Ok(false);
+            };
+            let in_ancestry = archive
+                .try_get_main_header_info(rotxn, peer_main_tip.as_ref())?
+                .is_some()
+                && archive.is_main_descendant(
+                    rotxn,
+                    peer_main_tip.get(),
+                    local_main_tip.get(),
+                )?;
+            if !in_ancestry {
+                self.unknown_mainchain_tip_heartbeats += 1;
+                if self.unknown_mainchain_tip_heartbeats
+                    >= MAX_UNKNOWN_MAINCHAIN_TIP_HEARTBEATS
+                {
+                    return Err(error::task::UnknownPeerMainchainTip {
+                        peer_main_tip,
+                        local_main_tip,
+                    }
+                    .into());
+                }
+                return Ok(false);
+            }
+        }
+        let peer_state_id = (&peer_state).into();
+        // Inserts at the back of the linked list, so that evicting from the
+        // front evicts the least recently received peer state
+        self.peer_states.insert(peer_state_id, peer_state);
+        while self.peer_states.len() > MAX_PEER_STATES {
+            let _evicted = self.peer_states.pop_front();
+        }
+        let changed = self.peer_state != Some(peer_state_id);
+        self.peer_state = Some(peer_state_id);
+        Ok(changed)
+    }
+}
 
 /// Refuse peers whose consensus rules differ from ours, before acting on
 /// anything they send. Closes the connection without reconnecting.
@@ -81,24 +183,30 @@ impl ConnectionTask {
             let Some(peer_tip_main_header_info) =
                 ctxt.archive.try_get_main_header_info(
                     &rotxn,
-                    &peer_tip_info.tip.main_block_hash,
+                    peer_tip_info.tip.main_block_hash.as_ref(),
                 )?
             else {
                 return Ok(None);
             };
-            let side_tips_tip = ctxt
-                .archive
-                .side_tips()
-                .get_mainchain_tip(&rotxn)
-                .map_err(archive::Error::from)?;
             // If the peer's mainchain tip is not an ancestor of ours, then ignore
             // the peer tip.
-            if !ctxt.archive.is_main_descendant(
-                &rotxn,
-                peer_tip_info.tip.main_block_hash,
-                side_tips_tip.block_hash(),
-            )? {
-                return Ok(None);
+            {
+                let Some(side_tips_tip) = ctxt
+                    .archive
+                    .side_tips()
+                    .get_mainchain_tip(&rotxn)
+                    .map_err(archive::Error::from)?
+                    .try_block_hash()
+                else {
+                    return Ok(None);
+                };
+                if !ctxt.archive.is_main_descendant(
+                    &rotxn,
+                    peer_tip_info.tip.main_block_hash.get(),
+                    side_tips_tip.get(),
+                )? {
+                    return Ok(None);
+                }
             }
             peer_tip_main_header_info.height
         };
@@ -174,8 +282,8 @@ impl ConnectionTask {
                 let rotxn = ctxt.env.read_txn()?;
                 if ctxt.archive.shared_mainchain_lineage(
                     &rotxn,
-                    tip_info.tip.main_block_hash,
-                    peer_tip_info.tip.main_block_hash,
+                    tip_info.tip.main_block_hash.get(),
+                    peer_tip_info.tip.main_block_hash.get(),
                 )? {
                     // Nothing to do in this case
                     return Ok(None);
@@ -209,8 +317,8 @@ impl ConnectionTask {
                 let rotxn = ctxt.env.read_txn()?;
                 if !ctxt.archive.shared_mainchain_lineage(
                     &rotxn,
-                    tip_info.tip.main_block_hash,
-                    peer_tip_info.tip.main_block_hash,
+                    tip_info.tip.main_block_hash.get(),
+                    peer_tip_info.tip.main_block_hash.get(),
                 )? {
                     // Nothing to do in this case
                     return Ok(None);
@@ -244,8 +352,8 @@ impl ConnectionTask {
                 let rotxn = ctxt.env.read_txn()?;
                 let main_ancestor = ctxt.archive.last_common_main_ancestor(
                     &rotxn,
-                    tip_info.tip.main_block_hash,
-                    peer_tip_info.tip.main_block_hash,
+                    tip_info.tip.main_block_hash.get(),
+                    peer_tip_info.tip.main_block_hash.get(),
                 )?;
                 let tip_ancestor_height = ctxt
                     .archive
@@ -317,8 +425,8 @@ impl ConnectionTask {
                 }
                 let main_ancestor = ctxt.archive.last_common_main_ancestor(
                     &rotxn,
-                    tip_info.tip.main_block_hash,
-                    peer_tip_info.tip.main_block_hash,
+                    tip_info.tip.main_block_hash.get(),
+                    peer_tip_info.tip.main_block_hash.get(),
                 )?;
                 let peer_tip_ancestor_height = ctxt
                     .archive
@@ -377,8 +485,8 @@ impl ConnectionTask {
                 }
                 let main_ancestor = ctxt.archive.last_common_main_ancestor(
                     &rotxn,
-                    tip_info.tip.main_block_hash,
-                    peer_tip_info.tip.main_block_hash,
+                    tip_info.tip.main_block_hash.get(),
+                    peer_tip_info.tip.main_block_hash.get(),
                 )?;
                 let main_ancestor_height =
                     ctxt.archive.get_main_height(&rotxn, main_ancestor)?;
@@ -479,7 +587,6 @@ impl ConnectionTask {
         }
     }
 
-    /// * Request any missing mainchain headers
     /// * Check claimed work
     /// * Check that BMM commitment matches peer tip
     /// * Check if peer tip is better, requesting headers if necessary
@@ -509,8 +616,9 @@ impl ConnectionTask {
                 .expect("Height should be known for tip");
             let bmm_verification =
                 ctxt.archive.get_best_main_verification(&rotxn, tip)?;
-            let total_work =
-                ctxt.archive.get_total_work(&rotxn, bmm_verification)?;
+            let total_work = ctxt
+                .archive
+                .get_total_work(&rotxn, bmm_verification.get())?;
             let tip = Tip {
                 block_hash: tip,
                 main_block_hash: bmm_verification,
@@ -521,53 +629,41 @@ impl ConnectionTask {
                 total_work,
             })
         };
-        // Check claimed work, request mainchain headers if necessary, verify
-        // BMM
+        // Check claimed work and verify BMM commitment
         {
             let rotxn = ctxt.env.read_txn()?;
-            match ctxt.archive.try_get_main_header_info(
+            if ctxt
+                .archive
+                .try_get_main_header_info(
+                    &rotxn,
+                    peer_tip_info.tip.main_block_hash.as_ref(),
+                )?
+                .is_none()
+            {
+                return Ok(());
+            }
+            let computed_total_work = ctxt.archive.get_total_work(
                 &rotxn,
-                &peer_tip_info.tip.main_block_hash,
-            )? {
-                None => {
-                    let info = Info::NeedMainchainAncestors {
-                        main_hash: peer_tip_info.tip.main_block_hash,
-                        peer_state_id: peer_state.into(),
-                    };
-                    info_tx
-                        .unbounded_send(info)
-                        .map_err(|_| blocking_task::TaskError::SendInfo)?;
-                    return Ok(());
-                }
-                Some(_main_header_info) => {
-                    let computed_total_work = ctxt.archive.get_total_work(
-                        &rotxn,
-                        peer_tip_info.tip.main_block_hash,
-                    )?;
-                    if peer_tip_info.total_work != computed_total_work {
-                        let ban_reason = BanReason::IncorrectTotalWork {
-                            tip: peer_tip_info.tip,
-                            total_work: peer_tip_info.total_work,
-                        };
-                        return Err(blocking_task::TaskError::PeerBan(
-                            ban_reason,
-                        ));
-                    }
-                    let bmm_commitment = ctxt
-                        .archive
-                        .get_main_block_info(
-                            &rotxn,
-                            &peer_tip_info.tip.main_block_hash,
-                        )?
-                        .bmm_commitment;
-                    if bmm_commitment != Some(peer_tip_info.tip.block_hash) {
-                        let ban_reason =
-                            BanReason::BmmVerificationFailed(peer_tip_info.tip);
-                        return Err(blocking_task::TaskError::PeerBan(
-                            ban_reason,
-                        ));
-                    }
-                }
+                peer_tip_info.tip.main_block_hash.get(),
+            )?;
+            if peer_tip_info.total_work != computed_total_work {
+                let ban_reason = BanReason::IncorrectTotalWork {
+                    tip: peer_tip_info.tip,
+                    total_work: peer_tip_info.total_work,
+                };
+                return Err(blocking_task::TaskError::PeerBan(ban_reason));
+            }
+            let bmm_commitment = ctxt
+                .archive
+                .get_main_block_info(
+                    &rotxn,
+                    peer_tip_info.tip.main_block_hash.as_ref(),
+                )?
+                .bmm_commitment;
+            if bmm_commitment != Some(peer_tip_info.tip.block_hash) {
+                let ban_reason =
+                    BanReason::BmmVerificationFailed(peer_tip_info.tip);
+                return Err(blocking_task::TaskError::PeerBan(ban_reason));
             }
         };
         // Check if the peer tip is better, requesting headers if necessary
@@ -753,29 +849,11 @@ impl ConnectionTask {
         }
     }
 
-    /// Record a peer state, evicting the least recently received states if the
-    /// cache is full. Returns the ID of the recorded peer state.
-    fn insert_peer_state(
-        peer_states: &mut LinkedHashMap<PeerStateId, PeerState>,
-        peer_state: PeerState,
-    ) -> PeerStateId {
-        let peer_state_id = (&peer_state).into();
-        // Inserts at the back of the linked list, so that evicting from the
-        // front evicts the least recently received peer state
-        peer_states.insert(peer_state_id, peer_state);
-        while peer_states.len() > MAX_PEER_STATES {
-            let _evicted = peer_states.pop_front();
-        }
-        peer_state_id
-    }
-
     async fn handle_peer_request(
         ctxt: &Arc<ConnectionContext>,
         info_tx: &mpsc::UnboundedSender<Info>,
         mailbox_sender: &mailbox::Sender,
-        peer_state: &mut Option<PeerStateId>,
-        // Bounded map associating peer state hashes to peer state
-        peer_states: &mut LinkedHashMap<PeerStateId, PeerState>,
+        task_state: &mut TaskState,
         response_tx: SendStream,
         request_msg: RequestMessage,
     ) -> Result<(), Error> {
@@ -783,9 +861,15 @@ impl ConnectionTask {
             RequestMessage::Heartbeat(heartbeat) => {
                 let new_peer_state = heartbeat.0;
                 let () = check_peer_version(new_peer_state.version)?;
-                let new_peer_state_id =
-                    Self::insert_peer_state(peer_states, new_peer_state);
-                if *peer_state != Some(new_peer_state_id) {
+                let state_changed = {
+                    let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
+                    task_state.handle_peer_state(
+                        &rotxn,
+                        &ctxt.archive,
+                        new_peer_state,
+                    )?
+                };
+                if state_changed {
                     let ctxt = Arc::clone(ctxt);
                     let info_tx = info_tx.clone();
                     let request_queue = mailbox_sender.request_tx.clone();
@@ -800,7 +884,6 @@ impl ConnectionTask {
                             )
                         }))
                         .map_err(|_| Error::SendBlockingTask)?;
-                    *peer_state = Some(new_peer_state_id);
                 }
                 Ok(())
             }
@@ -843,58 +926,17 @@ impl ConnectionTask {
         info_tx: &mpsc::UnboundedSender<Info>,
         request_queue: &request_queue::Sender,
         blocking_task_queue_tx: &mpsc::UnboundedSender<BlockingTaskFn>,
-        // known peer states
-        peer_states: &LinkedHashMap<PeerStateId, PeerState>,
+        task_state: &TaskState,
         msg: InternalMessage,
     ) -> Result<(), Error> {
         match msg {
             InternalMessage::ForwardRequest(request) => {
                 let _: bool = request_queue.send_request(request)?;
             }
-            InternalMessage::BmmVerification { res, peer_state_id } => {
-                if let Err(block_not_found) = res {
-                    tracing::warn!("{block_not_found}");
-                    return Ok(());
-                }
-                let Some(peer_state) = peer_states.get(&peer_state_id).copied()
-                else {
-                    // The peer state may have been evicted from the bounded
-                    // cache, so dropping the message is preferable to killing
-                    // the connection
-                    let err = Error::MissingPeerState(peer_state_id);
-                    tracing::warn!("{err}");
-                    return Ok(());
-                };
-                let ctxt = Arc::clone(ctxt);
-                let info_tx = info_tx.clone();
-                let request_queue = request_queue.clone();
-                let () = blocking_task_queue_tx
-                    .unbounded_send(Box::new(move || {
-                        Self::handle_peer_state(
-                            &ctxt,
-                            &info_tx,
-                            &request_queue,
-                            &peer_state,
-                        )
-                    }))
-                    .map_err(|_| Error::SendBlockingTask)?;
-            }
-            InternalMessage::BmmVerificationError(err) => {
-                tracing::error!(
-                    "Error attempting BMM verification: {:#}",
-                    ErrorChain::new(&err)
-                );
-            }
-            InternalMessage::MainchainAncestorsError(err) => {
-                tracing::error!(
-                    "Error fetching mainchain ancestors: {:#}",
-                    ErrorChain::new(&err)
-                );
-            }
-            InternalMessage::MainchainAncestors(peer_state_id)
-            | InternalMessage::Headers(peer_state_id)
+            InternalMessage::Headers(peer_state_id)
             | InternalMessage::BodiesAvailable(peer_state_id) => {
-                let Some(peer_state) = peer_states.get(&peer_state_id).copied()
+                let Some(peer_state) =
+                    task_state.peer_states.get(&peer_state_id).copied()
                 else {
                     // The peer state may have been evicted from the bounded
                     // cache, so dropping the message is preferable to killing
@@ -923,10 +965,7 @@ impl ConnectionTask {
 
     pub async fn run(self) -> Result<(), Error> {
         let ctxt = Arc::new(self.ctxt);
-        // current peer state
-        let mut peer_state = Option::<PeerStateId>::None;
-        // known peer states, bounded to `MAX_PEER_STATES`
-        let mut peer_states = LinkedHashMap::<PeerStateId, PeerState>::new();
+        let mut task_state = TaskState::default();
         let mut mailbox_stream = self
             .mailbox_rx
             .into_stream(self.connection, &self.received_msg_successfully);
@@ -939,7 +978,7 @@ impl ConnectionTask {
                         &self.info_tx,
                         &self.mailbox_tx.request_tx,
                         &self.mailbox_tx.blocking_task_queue_tx,
-                        &peer_states,
+                        &task_state,
                         msg,
                     )?;
                 }
@@ -973,7 +1012,7 @@ impl ConnectionTask {
                             .get_best_main_verification(&rotxn, tip)?;
                         let total_work = ctxt
                             .archive
-                            .get_total_work(&rotxn, bmm_verification)?;
+                            .get_total_work(&rotxn, bmm_verification.get())?;
                         let tip = Tip {
                             block_hash: tip,
                             main_block_hash: bmm_verification,
@@ -995,8 +1034,7 @@ impl ConnectionTask {
                         &ctxt,
                         &self.info_tx,
                         &self.mailbox_tx,
-                        &mut peer_state,
-                        &mut peer_states,
+                        &mut task_state,
                         response_tx,
                         request,
                     )
@@ -1025,10 +1063,9 @@ impl ConnectionTask {
 
 #[cfg(test)]
 mod tests {
-    use hashlink::LinkedHashMap;
-
-    use super::{ConnectionTask, MAX_PEER_STATES};
+    use super::{MAX_PEER_STATES, TaskState};
     use crate::{
+        archive::Archive,
         net::peer::{PeerState, PeerStateId},
         types::Version,
     };
@@ -1049,23 +1086,30 @@ mod tests {
     /// per-connection cache of known peer states must stay bounded, retaining
     /// the most recently received states.
     #[test]
-    fn peer_state_cache_is_bounded() {
-        let mut peer_states = LinkedHashMap::<PeerStateId, PeerState>::new();
+    fn peer_state_cache_is_bounded() -> anyhow::Result<()> {
+        let temp_dir = temp_dir::TempDir::new()?;
+        let mut opts = heed::EnvOpenOptions::new();
+        opts.map_size(64 * 1024 * 1024).max_dbs(Archive::NUM_DBS);
+        let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
+        let archive = Archive::new(&env)?;
+        let rotxn = env.read_txn()?;
+        let mut task_state = TaskState::default();
         let peer_state_ids: Vec<PeerStateId> = (0..2 * MAX_PEER_STATES)
             .map(|patch| {
-                ConnectionTask::insert_peer_state(
-                    &mut peer_states,
-                    peer_state(patch as u64),
-                )
+                let state = peer_state(patch as u64);
+                let _changed =
+                    task_state.handle_peer_state(&rotxn, &archive, state)?;
+                Ok::<_, anyhow::Error>(PeerStateId::from(&state))
             })
-            .collect();
-        assert_eq!(peer_states.len(), MAX_PEER_STATES);
+            .collect::<Result<_, _>>()?;
+        assert_eq!(task_state.peer_states.len(), MAX_PEER_STATES);
         for (idx, peer_state_id) in peer_state_ids.iter().enumerate() {
             assert_eq!(
-                peer_states.contains_key(peer_state_id),
+                task_state.peer_states.contains_key(peer_state_id),
                 idx >= peer_state_ids.len() - MAX_PEER_STATES,
                 "unexpected cache membership for peer state {idx}"
             );
         }
+        Ok(())
     }
 }

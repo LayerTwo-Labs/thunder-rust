@@ -112,7 +112,7 @@ where
                         );
                         self.block = None;
                         return Ok(Some((
-                            header_info.block_hash,
+                            header_info.block_hash.get(),
                             header,
                             body,
                         )));

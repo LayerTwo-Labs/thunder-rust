@@ -24,31 +24,14 @@ use crate::{
         message::{Request, RequestMessage},
         request_queue,
     },
-    types::proto::mainchain,
     util::join_set,
 };
-
-type BmmVerificationError = crate::node::error::mainchain_task::Response;
-
-type MainchainAncestorsError = crate::node::error::net_task::MainchainAncestors;
 
 /// Message received from the connection task / net task / node
 #[derive(Debug)]
 pub enum InternalMessage {
-    /// Indicates if a BMM verification request completed.
-    /// Does not indicate that BMM was verified successfully.
-    BmmVerification {
-        res: Result<(), mainchain::BlockNotFoundError>,
-        peer_state_id: PeerStateId,
-    },
-    /// Indicates an error attempting BMM verification
-    BmmVerificationError(BmmVerificationError),
     /// Forward a request
     ForwardRequest(Request),
-    /// Indicates that mainchain ancestors are now available
-    MainchainAncestors(PeerStateId),
-    /// Indicates an error fetching mainchain ancestors
-    MainchainAncestorsError(MainchainAncestorsError),
     /// Indicates that the requested headers are now available
     Headers(PeerStateId),
     /// Indicates that all requested missing block bodies are now available

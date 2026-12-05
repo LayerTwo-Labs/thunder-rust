@@ -159,10 +159,24 @@ impl utoipa::ToSchema for M6id {
 
 /// A block hash that is known to be non-zero. Bitcoin core often uses the
 /// all-zeros block hash to represent `Option::<bitcoin::BlockHash>::None`.
-#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[derive(
+    BorshSerialize,
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    Hash,
+    Ord,
+    PartialEq,
+    PartialOrd,
+    Serialize,
+)]
 #[repr(transparent)]
 #[serde(transparent)]
-pub struct NonZeroBitcoinBlockHash(bitcoin::BlockHash);
+pub struct NonZeroBitcoinBlockHash(
+    #[borsh(serialize_with = "util::borsh::serialize::bitcoin_block_hash")]
+    bitcoin::BlockHash,
+);
 
 impl NonZeroBitcoinBlockHash {
     pub fn new(block_hash: bitcoin::BlockHash) -> Option<Self> {
@@ -171,6 +185,30 @@ impl NonZeroBitcoinBlockHash {
         } else {
             Some(Self(block_hash))
         }
+    }
+
+    #[inline(always)]
+    pub const fn get(self) -> bitcoin::BlockHash {
+        self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for NonZeroBitcoinBlockHash {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let block_hash = bitcoin::BlockHash::deserialize(deserializer)?;
+        Self::new(block_hash).ok_or_else(|| {
+            serde::de::Error::custom("bitcoin block hash must be non-zero")
+        })
+    }
+}
+
+impl AsRef<bitcoin::BlockHash> for NonZeroBitcoinBlockHash {
+    #[inline(always)]
+    fn as_ref(&self) -> &bitcoin::BlockHash {
+        &self.0
     }
 }
 

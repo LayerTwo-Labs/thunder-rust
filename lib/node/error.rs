@@ -11,7 +11,10 @@ pub mod mainchain_task {
     use sneed::{EnvError, rwtxn::error as rwtxn};
     use thiserror::Error;
 
-    use crate::{archive, types::proto};
+    use crate::{
+        archive,
+        types::{NonZeroBitcoinBlockHash, proto},
+    };
 
     /// Error included in a response
     #[derive(Debug, Error)]
@@ -55,7 +58,7 @@ pub mod mainchain_task {
     #[derive(Debug, Error)]
     pub(in crate::node) enum Error {
         #[error("Ancestor info for tip ({tip}) was unavailable")]
-        AncestorInfoUnavailable { tip: bitcoin::BlockHash },
+        AncestorInfoUnavailable { tip: NonZeroBitcoinBlockHash },
         #[error("Database env error")]
         DbEnv(#[source] EnvError),
         #[error(transparent)]
@@ -64,41 +67,27 @@ pub mod mainchain_task {
         Mainchain(#[from] proto::Error),
         #[error("Failed to fetch ancestor info for tip ({tip})")]
         RequestAncestorInfos {
-            tip: bitcoin::BlockHash,
+            tip: NonZeroBitcoinBlockHash,
             source: RequestAncestorInfos,
         },
-        #[error("Send event error")]
-        SendEvent(#[source] futures::channel::mpsc::SendError),
         #[error("Send response error (oneshot)")]
         SendResponseOneshot,
         #[error("Failed to sync sidechain tips to mainchain tip ({tip})")]
         SyncSideTipsToTip {
-            tip: bitcoin::BlockHash,
+            tip: NonZeroBitcoinBlockHash,
             source: Box<SyncSideTipsToTip>,
         },
     }
 }
 
 pub mod net_task {
-    use std::sync::Arc;
-
     use error_fatality::{Fatality, Split};
     use futures::channel::{mpsc, oneshot};
     use sneed::{db::error as db, env::error as env, rwtxn::error as rwtxn};
     use thiserror::Error;
     use transitive::Transitive;
 
-    use crate::{
-        archive, mempool, net, node::error::mainchain_task, state, types::proto,
-    };
-
-    #[derive(Debug, Error)]
-    pub enum MainchainAncestors {
-        #[error("Requested block was not available: {block_hash}")]
-        BlockNotAvailable { block_hash: bitcoin::BlockHash },
-        #[error(transparent)]
-        MainchainTaskResponse(#[from] Arc<mainchain_task::Response>),
-    }
+    use crate::{archive, mempool, net, state, types::proto};
 
     #[allow(clippy::duplicated_attributes)]
     #[derive(Debug, Error, Fatality, Split, Transitive)]
@@ -125,9 +114,6 @@ pub mod net_task {
         #[error("Database write error")]
         #[fatal(true)]
         DbWrite(#[from] rwtxn::Error),
-        #[error("Forward mainchain task request failed")]
-        #[fatal(true)]
-        ForwardMainchainTaskRequest,
         #[error("mempool error")]
         #[fatal(true)]
         MemPool(#[from] mempool::Error),
@@ -137,15 +123,9 @@ pub mod net_task {
         #[error("peer info stream closed")]
         #[fatal(true)]
         PeerInfoRxClosed,
-        #[error("Receive mainchain task response cancelled")]
-        #[fatal(true)]
-        ReceiveMainchainTaskResponse,
         #[error("Receive reorg result cancelled (oneshot)")]
         #[fatal(true)]
         ReceiveReorgResultOneshot(#[source] oneshot::Canceled),
-        #[error("Send mainchain task request failed")]
-        #[fatal(true)]
-        SendMainchainTaskRequest,
         #[error("Send new tip ready failed")]
         #[fatal(true)]
         SendNewTipReady(#[source] mpsc::SendError),

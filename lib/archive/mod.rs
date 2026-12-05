@@ -11,8 +11,8 @@ use sneed::{
 };
 
 use crate::types::{
-    Accumulator, BlockHash, BmmResult, Body, Header, Tip, Txid, VERSION,
-    Version,
+    Accumulator, BlockHash, BmmResult, Body, Header, NonZeroBitcoinBlockHash,
+    Tip, Txid, VERSION, Version,
     proto::mainchain::{self, BlockHeaderInfo},
 };
 
@@ -36,7 +36,7 @@ pub struct Archive {
     /// different mainchain blocks, if there are any mainchain forks.
     bmm_results: DatabaseUnique<
         SerdeBincode<BlockHash>,
-        SerdeBincode<HashMap<bitcoin::BlockHash, BmmResult>>,
+        SerdeBincode<HashMap<NonZeroBitcoinBlockHash, BmmResult>>,
     >,
     bodies: DatabaseUnique<SerdeBincode<BlockHash>, SerdeBincode<Body>>,
     /// Ancestors, indexed exponentially such that the nth element in a vector
@@ -86,7 +86,7 @@ pub struct Archive {
     /// MUST be present.
     main_successors: DatabaseUnique<
         SerdeBincode<bitcoin::BlockHash>,
-        SerdeBincode<HashSet<bitcoin::BlockHash>>,
+        SerdeBincode<HashSet<NonZeroBitcoinBlockHash>>,
     >,
     /// Sidechain tips that can be re-orged to as of best known mainchain tip
     side_tips: SideTips,
@@ -273,7 +273,7 @@ impl Archive {
         &self,
         rotxn: &RoTxn,
         block_hash: BlockHash,
-    ) -> Result<HashMap<bitcoin::BlockHash, BmmResult>, Error> {
+    ) -> Result<HashMap<NonZeroBitcoinBlockHash, BmmResult>, Error> {
         let results = self
             .bmm_results
             .try_get(rotxn, &block_hash)
@@ -286,7 +286,7 @@ impl Archive {
         &self,
         rotxn: &RoTxn,
         block_hash: BlockHash,
-        main_hash: bitcoin::BlockHash,
+        main_hash: NonZeroBitcoinBlockHash,
     ) -> Result<Option<BmmResult>, Error> {
         let results = self.get_bmm_results(rotxn, block_hash)?;
         Ok(results.get(&main_hash).copied())
@@ -296,7 +296,7 @@ impl Archive {
         &self,
         rotxn: &RoTxn,
         block_hash: BlockHash,
-        main_hash: bitcoin::BlockHash,
+        main_hash: NonZeroBitcoinBlockHash,
     ) -> Result<BmmResult, Error> {
         self.try_get_bmm_result(rotxn, block_hash, main_hash)?
             .ok_or(Error::NoBmmResult(block_hash))
@@ -428,7 +428,7 @@ impl Archive {
         &self,
         rotxn: &RoTxn,
         block_hash: bitcoin::BlockHash,
-    ) -> Result<Option<HashSet<bitcoin::BlockHash>>, Error> {
+    ) -> Result<Option<HashSet<NonZeroBitcoinBlockHash>>, Error> {
         let successors = self
             .main_successors
             .try_get(rotxn, &block_hash)
@@ -440,7 +440,7 @@ impl Archive {
         &self,
         rotxn: &RoTxn,
         block_hash: bitcoin::BlockHash,
-    ) -> Result<HashSet<bitcoin::BlockHash>, Error> {
+    ) -> Result<HashSet<NonZeroBitcoinBlockHash>, Error> {
         self.try_get_main_successors(rotxn, block_hash)?
             .ok_or(Error::NoMainBlockHash(block_hash))
     }
@@ -510,7 +510,7 @@ impl Archive {
         &self,
         rotxn: &RoTxn,
         block_hash: BlockHash,
-    ) -> Result<Option<bitcoin::BlockHash>, Error> {
+    ) -> Result<Option<NonZeroBitcoinBlockHash>, Error> {
         let verifications = self.get_bmm_results(rotxn, block_hash)?;
         verifications
             .into_iter()
@@ -522,7 +522,7 @@ impl Archive {
                 }
             })
             .transpose_into_fallible()
-            .max_by_key(|main_hash| self.get_total_work(rotxn, *main_hash))
+            .max_by_key(|main_hash| self.get_total_work(rotxn, main_hash.get()))
     }
 
     /// Try to get the best valid mainchain verification for the specified block.
@@ -530,7 +530,7 @@ impl Archive {
         &self,
         rotxn: &RoTxn,
         block_hash: BlockHash,
-    ) -> Result<bitcoin::BlockHash, Error> {
+    ) -> Result<NonZeroBitcoinBlockHash, Error> {
         self.try_get_best_main_verification(rotxn, block_hash)?
             .ok_or(Error::NoBmmResult(block_hash))
     }
@@ -738,13 +738,13 @@ impl Archive {
                 }
                 if !self.is_main_descendant(
                     rwtxn,
-                    main_block_hash,
+                    main_block_hash.get(),
                     mainchain_tip.block_hash(),
                 )? {
                     continue;
                 }
                 let cumulative_work =
-                    self.get_total_work(rwtxn, main_block_hash)?;
+                    self.get_total_work(rwtxn, main_block_hash.get())?;
                 let () = self
                     .side_tips
                     .connect_sidechain_tip(
@@ -957,7 +957,7 @@ impl Archive {
                 self.get_main_successors(rwtxn, header.prev_main_hash)?;
             for main_block in main_blocks {
                 let Some(commitment) = self
-                    .get_main_block_info(rwtxn, &main_block)?
+                    .get_main_block_info(rwtxn, main_block.as_ref())?
                     .bmm_commitment
                 else {
                     tracing::trace!(%block_hash, "Failed BMM @ {main_block}: missing commitment");
@@ -970,7 +970,7 @@ impl Archive {
                     continue;
                 }
                 let main_header_info =
-                    self.get_main_header_info(rwtxn, &main_block)?;
+                    self.get_main_header_info(rwtxn, main_block.as_ref())?;
                 if header.prev_main_hash != main_header_info.prev_block_hash {
                     tracing::trace!(%block_hash, "Failed BMM @ {main_block}: should be impossible?");
                     bmm_results.insert(main_block, BmmResult::Failed);
@@ -993,7 +993,9 @@ impl Archive {
                             let parent_verified = *bmm_result
                                 == BmmResult::Verified
                                 && self.is_main_descendant(
-                                    rwtxn, *bmm_block, main_block,
+                                    rwtxn,
+                                    bmm_block.get(),
+                                    main_block.get(),
                                 )?;
                             Result::<bool, Error>::Ok(parent_verified)
                         })?;
@@ -1019,10 +1021,11 @@ impl Archive {
     pub fn put_main_block_info(
         &self,
         rwtxn: &mut RwTxn,
-        main_hash: bitcoin::BlockHash,
+        main_hash: NonZeroBitcoinBlockHash,
         block_info: &mainchain::BlockInfo,
     ) -> Result<(), Error> {
-        let main_header_info = self.get_main_header_info(rwtxn, &main_hash)?;
+        let main_header_info =
+            self.get_main_header_info(rwtxn, main_hash.as_ref())?;
         if main_header_info.prev_block_hash != bitcoin::BlockHash::all_zeros() {
             let _parent_info = self.get_main_block_info(
                 rwtxn,
@@ -1030,7 +1033,7 @@ impl Archive {
             )?;
         }
         self.main_block_infos
-            .put(rwtxn, &main_hash, block_info)
+            .put(rwtxn, main_hash.as_ref(), block_info)
             .map_err(DbError::from)?;
         let Some(commitment) = block_info.bmm_commitment else {
             return Ok(());
@@ -1054,7 +1057,9 @@ impl Archive {
                     .any(|(bmm_block, bmm_result)| {
                         let parent_verified = bmm_result == BmmResult::Verified
                             && self.is_main_descendant(
-                                rwtxn, bmm_block, main_hash,
+                                rwtxn,
+                                bmm_block.get(),
+                                main_hash.get(),
                             )?;
                         Result::<bool, Error>::Ok(parent_verified)
                     })?;
@@ -1104,13 +1109,13 @@ impl Archive {
                 header_info.work
             };
         self.main_block_hash_to_height
-            .put(rwtxn, &block_hash, &height)
+            .put(rwtxn, block_hash.as_ref(), &height)
             .map_err(DbError::from)?;
         self.main_header_infos
-            .put(rwtxn, &block_hash, header_info)
+            .put(rwtxn, block_hash.as_ref(), header_info)
             .map_err(DbError::from)?;
         self.total_work
-            .put(rwtxn, &block_hash, &total_work)
+            .put(rwtxn, block_hash.as_ref(), &total_work)
             .map_err(DbError::from)?;
         // Add to successors for predecessor
         {
@@ -1124,10 +1129,10 @@ impl Archive {
         // Store successors
         {
             let successors = self
-                .try_get_main_successors(rwtxn, block_hash)?
+                .try_get_main_successors(rwtxn, block_hash.get())?
                 .unwrap_or_default();
             self.main_successors
-                .put(rwtxn, &block_hash, &successors)
+                .put(rwtxn, block_hash.as_ref(), &successors)
                 .map_err(DbError::from)?;
         }
         // populate exponential ancestors
@@ -1151,7 +1156,7 @@ impl Archive {
             }
         }
         self.exponential_main_ancestors
-            .put(rwtxn, &block_hash, &exponential_ancestors)
+            .put(rwtxn, block_hash.as_ref(), &exponential_ancestors)
             .map_err(DbError::from)?;
         Ok(())
     }
@@ -1271,7 +1276,7 @@ impl Archive {
     ) -> impl FallibleIterator<Item = bitcoin::BlockHash, Error = Error> + 'a
     {
         self.main_ancestor_header_infos(rotxn, block_hash)
-            .map(|info| Ok(info.block_hash))
+            .map(|info| Ok(info.block_hash.get()))
     }
 
     /// Find the last common ancestor of two blocks, if headers for both exist
@@ -1451,8 +1456,8 @@ impl Archive {
             (_, 0) => return Ok(Some(tip0)),
             (_, _) => (),
         }
-        let work0 = self.get_total_work(rotxn, tip0.main_block_hash)?;
-        let work1 = self.get_total_work(rotxn, tip1.main_block_hash)?;
+        let work0 = self.get_total_work(rotxn, tip0.main_block_hash.get())?;
+        let work1 = self.get_total_work(rotxn, tip1.main_block_hash.get())?;
         match (work0.cmp(&work1), height0.cmp(&height1)) {
             (Ordering::Less | Ordering::Equal, Ordering::Less) => {
                 // No ancestor of tip0 can have greater height,
@@ -1469,8 +1474,8 @@ impl Archive {
                 // Otherwise, prefer tip with greater work
                 if self.shared_mainchain_lineage(
                     rotxn,
-                    tip0.main_block_hash,
-                    tip1.main_block_hash,
+                    tip0.main_block_hash.get(),
+                    tip1.main_block_hash.get(),
                 )? {
                     Ok(Some(tip0))
                 } else {
@@ -1482,8 +1487,8 @@ impl Archive {
                 // Otherwise, prefer tip with greater work
                 if !self.shared_mainchain_lineage(
                     rotxn,
-                    tip0.main_block_hash,
-                    tip1.main_block_hash,
+                    tip0.main_block_hash.get(),
+                    tip1.main_block_hash.get(),
                 )? {
                     Ok(Some(tip0))
                 } else {
@@ -1495,8 +1500,8 @@ impl Archive {
                 // mainchain ancestor had greater or equal height
                 let main_ancestor = self.last_common_main_ancestor(
                     rotxn,
-                    tip0.main_block_hash,
-                    tip1.main_block_hash,
+                    tip0.main_block_hash.get(),
+                    tip1.main_block_hash.get(),
                 )?;
                 let tip0_ancestor_height = self
                     .ancestors(rotxn, block_hash0)
@@ -1525,8 +1530,8 @@ impl Archive {
                 // mainchain ancestor had greater or equal height
                 let main_ancestor = self.last_common_main_ancestor(
                     rotxn,
-                    tip0.main_block_hash,
-                    tip1.main_block_hash,
+                    tip0.main_block_hash.get(),
+                    tip1.main_block_hash.get(),
                 )?;
                 let tip1_ancestor_height = self
                     .ancestors(rotxn, block_hash1)
@@ -1559,8 +1564,8 @@ impl Archive {
                 // before common mainchain ancestor
                 let main_ancestor = self.last_common_main_ancestor(
                     rotxn,
-                    tip0.main_block_hash,
-                    tip1.main_block_hash,
+                    tip0.main_block_hash.get(),
+                    tip1.main_block_hash.get(),
                 )?;
                 let main_ancestor_height =
                     self.get_main_height(rotxn, main_ancestor)?;

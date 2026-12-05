@@ -9,7 +9,9 @@ use sneed::{
     db::error as db_error,
 };
 
-use crate::types::proto::mainchain::BlockHeaderInfo;
+use crate::types::{
+    NonZeroBitcoinBlockHash, proto::mainchain::BlockHeaderInfo,
+};
 
 pub mod error;
 pub use error::Error;
@@ -23,9 +25,13 @@ pub struct MainchainTip {
 impl MainchainTip {
     pub fn block_hash(&self) -> bitcoin::BlockHash {
         match self.tip_info {
-            Some(info) => info.block_hash,
+            Some(info) => info.block_hash.get(),
             None => bitcoin::BlockHash::all_zeros(),
         }
+    }
+
+    pub fn try_block_hash(&self) -> Option<NonZeroBitcoinBlockHash> {
+        self.tip_info.map(|info| info.block_hash)
     }
 }
 
@@ -58,7 +64,7 @@ pub struct SidechainTipInfo {
     sidechain_height: u32,
     pub(crate) work: bitcoin::Work,
     /// Main block hash with the least amount of work
-    pub(crate) main_block_hash: bitcoin::BlockHash,
+    pub(crate) main_block_hash: NonZeroBitcoinBlockHash,
 }
 
 pub struct SidechainTip {
@@ -194,7 +200,7 @@ impl SideTips {
     pub(in crate::archive) fn connect_sidechain_tip(
         &self,
         rwtxn: &mut RwTxn,
-        main_block_hash: bitcoin::BlockHash,
+        main_block_hash: NonZeroBitcoinBlockHash,
         cumulative_work: bitcoin::Work,
         sidechain_block_hash: crate::types::BlockHash,
         sidechain_header_data: SidechainHeaderData,
@@ -307,7 +313,9 @@ impl SideTips {
         };
         let new_mainchain_tip_info = if let Some(prev_tip_info) = prev_tip_info
         {
-            if prev_tip_info.block_hash != mainchain_tip_info.prev_block_hash {
+            if prev_tip_info.block_hash.get()
+                != mainchain_tip_info.prev_block_hash
+            {
                 return Err(
                     error::DisconnectMainchainTip::InvalidMainchainParent {
                         expected: mainchain_tip_info.prev_block_hash,

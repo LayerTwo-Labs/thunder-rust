@@ -124,11 +124,6 @@ pub enum Info {
         err: ConnectionError,
         resolved_peer_addr: ResolvedPeerAddress,
     },
-    /// Need Mainchain ancestors for the specified tip
-    NeedMainchainAncestors {
-        main_hash: bitcoin::BlockHash,
-        peer_state_id: PeerStateId,
-    },
     /// New tip ready (body and header exist in archive, BMM verified)
     NewTipReady(Tip),
     NewTransaction(AuthorizedTransaction),

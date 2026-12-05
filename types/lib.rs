@@ -551,8 +551,7 @@ pub enum BmmResult {
 )]
 pub struct Tip {
     pub block_hash: BlockHash,
-    #[borsh(serialize_with = "util::borsh::serialize::bitcoin_block_hash")]
-    pub main_block_hash: bitcoin::BlockHash,
+    pub main_block_hash: NonZeroBitcoinBlockHash,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
