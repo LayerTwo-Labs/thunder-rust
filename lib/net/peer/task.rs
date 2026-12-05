@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
+use bitcoin::hashes::Hash as _;
 use fallible_iterator::FallibleIterator;
 use futures::{StreamExt as _, channel::mpsc};
 use hashlink::LinkedHashMap;
@@ -498,6 +499,11 @@ impl ConnectionTask {
             // Nothing to do in this case
             return Ok(());
         };
+        if peer_tip_info.tip.main_block_hash == bitcoin::BlockHash::all_zeros()
+        {
+            /// Nothing to do in this case
+            return Ok(());
+        }
         let tip_info = 'tip_info: {
             let rotxn = ctxt.env.read_txn()?;
             let Some(tip) = ctxt.state.try_get_tip(&rotxn)? else {
