@@ -87,7 +87,7 @@ pub mod compute_merkle_root {
     #[derive(Debug, Error)]
     #[error("failed to compute merkle root")]
     #[repr(transparent)]
-    pub struct Error(Box<Inner>);
+    pub struct Error(#[source] Box<Inner>);
 
     impl From<Inner> for Error {
         fn from(err: Inner) -> Self {
