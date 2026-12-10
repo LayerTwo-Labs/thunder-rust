@@ -19,7 +19,7 @@ use futures::{
 };
 use nonempty::NonEmpty;
 use rand::{RngExt as _, SeedableRng, rngs::ChaCha20Rng};
-use sneed::{DbError, EnvError, RwTxn, RwTxnError};
+use sneed::{DbError, EnvError, RoTxn, RwTxn, RwTxnError};
 use tokio::task::{self, JoinHandle};
 use tokio_stream::StreamNotifyClose;
 
@@ -33,7 +33,8 @@ use crate::{
     node::{FatalErrorTx, error::net_task::Error, supervise},
     state::{self, State},
     types::{
-        BmmResult, Body, Header, MerkleRoot, Tip,
+        AuthorizedTransaction, Block, BlockHash, BmmResult, Body, Header,
+        MerkleRoot, Tip,
         authorization::BatchVerificationContext,
         net::{PeerAddress, ResolvedPeerAddress},
         proto::mainchain::{self, Event as MainchainBlockEvent},
@@ -212,6 +213,153 @@ pub(in crate::node) fn disconnect_tip_(
     Ok(())
 }
 
+fn get_current_tip(
+    rotxn: &RoTxn,
+    archive: &Archive,
+    state: &State,
+) -> Result<Option<Tip>, Error> {
+    state
+        .try_get_tip(rotxn)?
+        .map(|tip_hash| {
+            let bmm_verification =
+                archive.get_best_main_verification(rotxn, tip_hash)?;
+            Ok::<_, Error>(Tip {
+                block_hash: tip_hash,
+                main_block_hash: bmm_verification,
+            })
+        })
+        .transpose()
+}
+
+/// Load the new tip and its ancestors up to, but excluding, the common
+/// ancestor.
+fn get_blocks_to_apply(
+    rotxn: &RoTxn,
+    archive: &Archive,
+    new_tip: Tip,
+    common_ancestor: Option<BlockHash>,
+) -> Result<NonEmpty<(Header, Body)>, Error> {
+    let header = archive.get_header(rotxn, new_tip.block_hash)?;
+    let body = archive.get_body(rotxn, new_tip.block_hash)?;
+    let ancestors = if let Some(prev_side_hash) = header.prev_side_hash {
+        archive
+            .ancestors(rotxn, prev_side_hash)
+            .take_while(|block_hash| {
+                Ok(common_ancestor.is_none_or(|common_ancestor| {
+                    *block_hash != common_ancestor
+                }))
+            })
+            .map(|block_hash| {
+                let header = archive.get_header(rotxn, block_hash)?;
+                let body = archive.get_body(rotxn, block_hash)?;
+                Ok((header, body))
+            })
+            .collect()?
+    } else {
+        Vec::new()
+    };
+    Ok(NonEmpty {
+        head: (header, body),
+        tail: ancestors,
+    })
+}
+
+fn disconnect_to_common_ancestor(
+    rwtxn: &mut RwTxn<'_>,
+    archive: &Archive,
+    mempool: &MemPool,
+    state: &State,
+    tip: Option<Tip>,
+    tip_height: Option<u32>,
+    common_ancestor: Option<BlockHash>,
+) -> Result<(), Error> {
+    if let Some(tip_height) = tip_height {
+        let common_ancestor_height =
+            if let Some(common_ancestor) = common_ancestor {
+                Some(archive.get_height(rwtxn, common_ancestor)?)
+            } else {
+                None
+            };
+        tracing::debug!(
+            ?tip,
+            ?tip_height,
+            ?common_ancestor,
+            ?common_ancestor_height,
+            "Disconnecting tip until common ancestor is reached"
+        );
+        let disconnects =
+            if let Some(common_ancestor_height) = common_ancestor_height {
+                tip_height - common_ancestor_height
+            } else {
+                tip_height + 1
+            };
+        for _ in 0..disconnects {
+            let () = disconnect_tip_(rwtxn, archive, mempool, state)?;
+        }
+    }
+    let tip_hash = state.try_get_tip(rwtxn)?;
+    assert_eq!(tip_hash, common_ancestor);
+    Ok(())
+}
+
+#[repr(transparent)]
+struct TwoWayPegDataBatch {
+    /// Newest first, so that `pop` returns the next entry to apply.
+    remaining:
+        Vec<(bitcoin::BlockHash, mainchain::two_way_peg_data::BlockInfo)>,
+}
+
+impl TwoWayPegDataBatch {
+    /// Load mainchain block infos after the common ancestor's `prev_main_hash`
+    /// and through the new tip's `prev_main_hash`.
+    fn from_archive(
+        rotxn: &RoTxn,
+        archive: &Archive,
+        common_ancestor: Option<BlockHash>,
+        new_tip_header: &Header,
+    ) -> Result<Self, Error> {
+        let common_ancestor_header =
+            if let Some(common_ancestor) = common_ancestor {
+                Some(archive.get_header(rotxn, common_ancestor)?)
+            } else {
+                None
+            };
+        let common_ancestor_prev_main_hash =
+            common_ancestor_header.map(|header| header.prev_main_hash);
+        let remaining = archive
+            .main_ancestors(rotxn, new_tip_header.prev_main_hash)
+            .take_while(|ancestor| {
+                Ok(Some(ancestor) != common_ancestor_prev_main_hash.as_ref())
+            })
+            .map(|ancestor| {
+                let height = archive.get_main_height(rotxn, ancestor)?;
+                let block_info =
+                    archive.get_main_block_info(rotxn, &ancestor)?;
+                let block_info = mainchain::two_way_peg_data::BlockInfo {
+                    height,
+                    inner: block_info,
+                };
+                Ok((ancestor, block_info))
+            })
+            .collect()
+            .map_err(Error::from)?;
+        Ok(Self { remaining })
+    }
+
+    /// Pop entries through `header.prev_main_hash`, returning the resulting
+    /// two-way-peg data for the header.
+    fn take_for_block(&mut self, header: &Header) -> mainchain::TwoWayPegData {
+        let mut two_way_peg_data = mainchain::TwoWayPegData::default();
+        while let Some((block_hash, block_info)) = self.remaining.pop() {
+            two_way_peg_data.block_info.replace(block_hash, block_info);
+            if block_hash == header.prev_main_hash {
+                break;
+            }
+        }
+        two_way_peg_data
+    }
+}
+
 /// Re-org to the specified tip, if it is better than the current tip.
 /// The new tip block and all ancestor blocks must exist in the node's archive.
 /// A result of `Ok(true)` indicates a successful re-org.
@@ -227,17 +375,7 @@ fn reorg_to_tip<ThreadLocalStorage>(
 ) -> Result<bool, Error> {
     let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
     let tip_height = state.try_get_height(&rwtxn)?;
-    let tip = state
-        .try_get_tip(&rwtxn)?
-        .map(|tip_hash| {
-            let bmm_verification =
-                archive.get_best_main_verification(&rwtxn, tip_hash)?;
-            Ok::<_, Error>(Tip {
-                block_hash: tip_hash,
-                main_block_hash: bmm_verification,
-            })
-        })
-        .transpose()?;
+    let tip = get_current_tip(&rwtxn, archive, state)?;
     if let Some(tip) = tip {
         // check that new tip is better than current tip
         if archive.better_tip(&rwtxn, tip, new_tip)? != Some(new_tip) {
@@ -259,100 +397,26 @@ fn reorg_to_tip<ThreadLocalStorage>(
         None
     };
     // Check that all necessary bodies exist before disconnecting tip
-    let blocks_to_apply: NonEmpty<(Header, Body)> = {
-        let header = archive.get_header(&rwtxn, new_tip.block_hash)?;
-        let body = archive.get_body(&rwtxn, new_tip.block_hash)?;
-        let ancestors = if let Some(prev_side_hash) = header.prev_side_hash {
-            archive
-                .ancestors(&rwtxn, prev_side_hash)
-                .take_while(|block_hash| {
-                    Ok(common_ancestor.is_none_or(|common_ancestor| {
-                        *block_hash != common_ancestor
-                    }))
-                })
-                .map(|block_hash| {
-                    let header = archive.get_header(&rwtxn, block_hash)?;
-                    let body = archive.get_body(&rwtxn, block_hash)?;
-                    Ok((header, body))
-                })
-                .collect()?
-        } else {
-            Vec::new()
-        };
-        NonEmpty {
-            head: (header, body),
-            tail: ancestors,
-        }
-    };
-    // Disconnect tip until common ancestor is reached
-    if let Some(tip_height) = tip_height {
-        let common_ancestor_height =
-            if let Some(common_ancestor) = common_ancestor {
-                Some(archive.get_height(&rwtxn, common_ancestor)?)
-            } else {
-                None
-            };
-        tracing::debug!(
-            ?tip,
-            ?tip_height,
-            ?common_ancestor,
-            ?common_ancestor_height,
-            "Disconnecting tip until common ancestor is reached"
-        );
-        let disconnects =
-            if let Some(common_ancestor_height) = common_ancestor_height {
-                tip_height - common_ancestor_height
-            } else {
-                tip_height + 1
-            };
-        for _ in 0..disconnects {
-            let () = disconnect_tip_(&mut rwtxn, archive, mempool, state)?;
-        }
-    }
-    {
-        let tip_hash = state.try_get_tip(&rwtxn)?;
-        assert_eq!(tip_hash, common_ancestor);
-    }
-    let mut two_way_peg_data_batch: Vec<_> = {
-        let common_ancestor_header =
-            if let Some(common_ancestor) = common_ancestor {
-                Some(archive.get_header(&rwtxn, common_ancestor)?)
-            } else {
-                None
-            };
-        let common_ancestor_prev_main_hash =
-            common_ancestor_header.map(|header| header.prev_main_hash);
-        archive
-            .main_ancestors(&rwtxn, blocks_to_apply.head.0.prev_main_hash)
-            .take_while(|ancestor| {
-                Ok(Some(ancestor) != common_ancestor_prev_main_hash.as_ref())
-            })
-            .map(|ancestor| {
-                let height = archive.get_main_height(&rwtxn, ancestor)?;
-                let block_info =
-                    archive.get_main_block_info(&rwtxn, &ancestor)?;
-                let block_info = mainchain::two_way_peg_data::BlockInfo {
-                    height,
-                    inner: block_info,
-                };
-                Ok((ancestor, block_info))
-            })
-            .collect()?
-    };
+    let blocks_to_apply =
+        get_blocks_to_apply(&rwtxn, archive, new_tip, common_ancestor)?;
+    let () = disconnect_to_common_ancestor(
+        &mut rwtxn,
+        archive,
+        mempool,
+        state,
+        tip,
+        tip_height,
+        common_ancestor,
+    )?;
+    let mut two_way_peg_data_batch = TwoWayPegDataBatch::from_archive(
+        &rwtxn,
+        archive,
+        common_ancestor,
+        &blocks_to_apply.head.0,
+    )?;
     // Apply blocks until new tip is reached
     for (header, body) in blocks_to_apply.into_iter().rev() {
-        let two_way_peg_data = {
-            let mut two_way_peg_data = mainchain::TwoWayPegData::default();
-            'fill_2wpd: while let Some((block_hash, block_info)) =
-                two_way_peg_data_batch.pop()
-            {
-                two_way_peg_data.block_info.replace(block_hash, block_info);
-                if block_hash == header.prev_main_hash {
-                    break 'fill_2wpd;
-                }
-            }
-            two_way_peg_data
-        };
+        let two_way_peg_data = two_way_peg_data_batch.take_for_block(&header);
         let () = match connect_tip_(
             &mut rwtxn,
             archive,
@@ -383,13 +447,7 @@ fn reorg_to_tip<ThreadLocalStorage>(
                 return Err(err);
             }
         };
-        let new_tip_hash = state.try_get_tip(&rwtxn)?.unwrap();
-        let bmm_verification =
-            archive.get_best_main_verification(&rwtxn, new_tip_hash)?;
-        let new_tip = Tip {
-            block_hash: new_tip_hash,
-            main_block_hash: bmm_verification,
-        };
+        let new_tip = get_current_tip(&rwtxn, archive, state)?.unwrap();
         if let Some(tip) = tip
             && archive.better_tip(&rwtxn, tip, new_tip)? != Some(new_tip)
         {
@@ -424,6 +482,30 @@ struct NetTaskContext {
 type NewTipReadyMessage =
     (Tip, Option<SocketAddr>, Option<oneshot::Sender<bool>>);
 
+/// Attempt to switch to a descendant tip once a body has been stored, if all
+/// other ancestor bodies are available. Each descendant tip maps to the peers
+/// that sent that tip.
+type DescendantTips = HashMap<BlockHash, HashMap<Tip, HashSet<SocketAddr>>>;
+
+#[derive(Debug)]
+enum MailboxItem {
+    AcceptConnection(
+        Result<
+            Option<SocketAddr>,
+            <net::error::AcceptConnection as Split>::Fatal,
+        >,
+    ),
+    MainchainBlockEvent(MainchainBlockEvent),
+    // Apply new tip from peer or self.
+    // An optional oneshot sender can be used receive the result of
+    // attempting to reorg to the new tip, on the corresponding oneshot
+    // receiver.
+    NewTipReady(Tip, Option<SocketAddr>, Option<oneshot::Sender<bool>>),
+    PeerInfo(Option<(SocketAddr, Option<PeerConnectionInfo>)>),
+    // Signal to reconnect to a peer
+    ReconnectPeer(ResolvedPeerAddress),
+}
+
 struct NetTask {
     ctxt: NetTaskContext,
     mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
@@ -446,15 +528,341 @@ struct NetTask {
 }
 
 impl NetTask {
+    fn notify_descendant_tip_sources(
+        ctxt: &NetTaskContext,
+        rotxn: &RoTxn,
+        descendant_tips: &mut DescendantTips,
+        new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
+        tip: Option<Tip>,
+        descendant_tip: Tip,
+        sources: HashSet<SocketAddr>,
+    ) -> Result<(), Error> {
+        let common_ancestor_height = if let Some(tip) = tip
+            && let Some(common_ancestor) = ctxt.archive.last_common_ancestor(
+                rotxn,
+                descendant_tip.block_hash,
+                tip.block_hash,
+            )? {
+            Some(ctxt.archive.get_height(rotxn, common_ancestor)?)
+        } else {
+            None
+        };
+        let earliest_missing_body = ctxt
+            .archive
+            .iter_missing_bodies(
+                rotxn,
+                descendant_tip.block_hash,
+                common_ancestor_height.map_or(0, |height| height + 1),
+            )
+            .next()?;
+        // If a better tip is ready, send a notification
+        'better_tip: {
+            let next_tip =
+                if let Some(earliest_missing_body) = earliest_missing_body {
+                    descendant_tips
+                        .entry(earliest_missing_body)
+                        .or_default()
+                        .entry(descendant_tip)
+                        .or_default()
+                        .extend(sources.iter().cloned());
+
+                    // Parent of the earlist missing body
+                    ctxt.archive
+                        .get_header(rotxn, earliest_missing_body)?
+                        .prev_side_hash
+                        .map(|tip_hash| {
+                            let bmm_verification = ctxt
+                                .archive
+                                .get_best_main_verification(rotxn, tip_hash)?;
+                            Ok::<_, Error>(Tip {
+                                block_hash: tip_hash,
+                                main_block_hash: bmm_verification,
+                            })
+                        })
+                        .transpose()?
+                } else {
+                    Some(descendant_tip)
+                };
+            let Some(next_tip) = next_tip else {
+                break 'better_tip;
+            };
+            if let Some(tip) = tip
+                && ctxt.archive.better_tip(rotxn, tip, next_tip)?
+                    != Some(next_tip)
+            {
+                break 'better_tip;
+            } else {
+                tracing::debug!(
+                    new_tip = ?next_tip,
+                    "sending new tip ready to sources"
+                );
+                for addr in sources {
+                    tracing::trace!(%addr, new_tip = ?next_tip, "sending new tip ready");
+                    let () = new_tip_ready_tx
+                        .unbounded_send((next_tip, Some(addr), None))
+                        .map_err(|err| {
+                            Error::SendNewTipReady(err.into_send_error())
+                        })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn notify_new_tips_after_block(
+        ctxt: &NetTaskContext,
+        rotxn: &RoTxn,
+        descendant_tips: &mut DescendantTips,
+        new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
+        addr: SocketAddr,
+        block: &Block,
+        descendant_tip: Tip,
+    ) -> Result<(), Error> {
+        let block_hash = block.header.hash();
+        let tip = ctxt
+            .state
+            .try_get_tip(rotxn)?
+            .map(|tip_hash| {
+                let bmm_verification =
+                    ctxt.archive.get_best_main_verification(rotxn, tip_hash)?;
+                Ok::<_, Error>(Tip {
+                    block_hash: tip_hash,
+                    main_block_hash: bmm_verification,
+                })
+            })
+            .transpose()?;
+        // Find the BMM verification that is an ancestor of
+        // `main_descendant_tip`
+        let main_block_hash = ctxt
+            .archive
+            .get_bmm_results(rotxn, block_hash)?
+            .into_iter()
+            .map(Result::<_, Error>::Ok)
+            .transpose_into_fallible()
+            .find_map(|(main_block_hash, bmm_result)| match bmm_result {
+                BmmResult::Failed => Ok(None),
+                BmmResult::Verified => {
+                    if ctxt.archive.is_main_descendant(
+                        rotxn,
+                        main_block_hash.get(),
+                        descendant_tip.main_block_hash.get(),
+                    )? {
+                        Ok(Some(main_block_hash))
+                    } else {
+                        Ok(None)
+                    }
+                }
+            })?
+            .unwrap();
+        let block_tip = Tip {
+            block_hash,
+            main_block_hash,
+        };
+
+        if block.header.prev_side_hash == tip.map(|tip| tip.block_hash) {
+            tracing::trace!(
+                ?block_tip,
+                %addr,
+                "sending new tip ready, originating from peer"
+            );
+
+            let () = new_tip_ready_tx
+                .unbounded_send((block_tip, Some(addr), None))
+                .map_err(|err| Error::SendNewTipReady(err.into_send_error()))?;
+        }
+        let Some(block_descendant_tips) = descendant_tips.remove(&block_hash)
+        else {
+            return Ok(());
+        };
+        for (descendant_tip, sources) in block_descendant_tips {
+            let () = Self::notify_descendant_tip_sources(
+                ctxt,
+                rotxn,
+                descendant_tips,
+                new_tip_ready_tx,
+                tip,
+                descendant_tip,
+                sources,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn handle_block_response(
+        ctxt: &NetTaskContext,
+        descendant_tips: &mut DescendantTips,
+        new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
+        addr: SocketAddr,
+        req: peer_message::GetBlockRequest,
+        resp: &PeerResponse,
+        block: &Block,
+    ) -> Result<(), Error> {
+        let block_hash = req.block_hash;
+        let descendant_tip = req.descendant_tip.unwrap();
+        let ancestor = req.ancestor;
+        let peer_state_id = req.peer_state_id.unwrap();
+        if block.header.hash() != block_hash {
+            // Invalid response
+            tracing::warn!(
+                %addr,
+                ?req,
+                ?resp,
+                "Invalid response from peer; unexpected block hash"
+            );
+            let () = ctxt.net.remove_active_peer(addr);
+            return Ok(());
+        }
+        {
+            let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
+            let () =
+                ctxt.archive.put_body(&mut rwtxn, block_hash, &block.body)?;
+            rwtxn.commit().map_err(RwTxnError::from)?;
+        }
+        let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
+        // Notify the peer connection if all requested block bodies are
+        // now available
+        {
+            let ancestor_height = if let Some(ancestor) = ancestor {
+                Some(ctxt.archive.get_height(&rotxn, ancestor)?)
+            } else {
+                None
+            };
+            let earliest_missing_body = ctxt
+                .archive
+                .iter_missing_bodies(
+                    &rotxn,
+                    block_hash,
+                    ancestor_height.map_or(0, |height| height + 1),
+                )
+                .next()?;
+            if let Some(earliest_missing_body) = earliest_missing_body {
+                descendant_tips
+                    .entry(earliest_missing_body)
+                    .or_default()
+                    .entry(descendant_tip)
+                    .or_default()
+                    .insert(addr);
+            } else {
+                let message =
+                    PeerConnectionMessage::BodiesAvailable(peer_state_id);
+                let _: bool = ctxt.net.push_internal_message(message, addr);
+            }
+        }
+        Self::notify_new_tips_after_block(
+            ctxt,
+            &rotxn,
+            descendant_tips,
+            new_tip_ready_tx,
+            addr,
+            block,
+            descendant_tip,
+        )
+    }
+
+    fn store_headers(
+        ctxt: &NetTaskContext,
+        headers: &[Header],
+    ) -> Result<(), Error> {
+        task::block_in_place(|| {
+            let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
+            for header in headers {
+                let block_hash = header.hash();
+                if ctxt.archive.try_get_header(&rwtxn, block_hash)?.is_none() {
+                    if let Some(parent) = header.prev_side_hash
+                        && ctxt
+                            .archive
+                            .try_get_header(&rwtxn, parent)?
+                            .is_none()
+                    {
+                        break;
+                    } else {
+                        ctxt.archive.put_header(&mut rwtxn, header)?;
+                    }
+                }
+            }
+            rwtxn.commit().map_err(RwTxnError::from)?;
+            Ok::<_, Error>(())
+        })
+    }
+
+    fn handle_headers_response(
+        ctxt: &NetTaskContext,
+        addr: SocketAddr,
+        req: peer_message::GetHeadersRequest,
+        headers: Vec<Header>,
+    ) -> Result<(), Error> {
+        let end = req.end;
+        let height = req.height.unwrap();
+        let peer_state_id = req.peer_state_id.unwrap();
+        // check that the end header is as requested
+        let Some(end_header) = headers.last() else {
+            tracing::warn!(%addr, ?req, "Invalid response from peer; missing end header");
+            let () = ctxt.net.remove_active_peer(addr);
+            return Ok(());
+        };
+        let end_header_hash = end_header.hash();
+        if end_header_hash != end {
+            tracing::warn!(%addr, ?req, ?end_header,"Invalid response from peer; unexpected end header");
+            let () = ctxt.net.remove_active_peer(addr);
+            return Ok(());
+        }
+        // Must be at least one header due to previous check
+        let start_hash = headers.first().unwrap().prev_side_hash;
+        // check that the first header is after a start block
+        if let Some(start_hash) = start_hash
+            && !req.start.contains(&start_hash)
+        {
+            tracing::warn!(%addr, ?req, %start_hash, "Invalid response from peer; invalid start hash");
+            let () = ctxt.net.remove_active_peer(addr);
+            return Ok(());
+        }
+        // check that the end header height is as expected
+        {
+            let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
+            let start_height = if let Some(start_hash) = start_hash {
+                Some(ctxt.archive.get_height(&rotxn, start_hash)?)
+            } else {
+                None
+            };
+            let end_height = match start_height {
+                Some(start_height) => start_height + headers.len() as u32,
+                None => headers.len() as u32 - 1,
+            };
+            if end_height != height {
+                tracing::warn!(%addr, ?req, ?start_hash, "Invalid response from peer; invalid end height");
+                let () = ctxt.net.remove_active_peer(addr);
+                return Ok(());
+            }
+        }
+        // check that headers are sequential based on prev_side_hash,
+        // and no header builds on an invalidated block.
+        {
+            let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
+            let mut prev_side_hash = start_hash;
+            for header in &headers {
+                if header.prev_side_hash != prev_side_hash {
+                    tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; non-sequential headers");
+                    let () = ctxt.net.remove_active_peer(addr);
+                    return Ok(());
+                }
+                if ctxt.archive.invalidated_block(&rotxn, &header.hash())? {
+                    tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; invalidated block header");
+                    let () = ctxt.net.remove_active_peer(addr);
+                    return Ok(());
+                }
+                prev_side_hash = Some(header.hash());
+            }
+        }
+        let () = Self::store_headers(ctxt, &headers)?;
+        // Notify peer connection that headers are available
+        let message = PeerConnectionMessage::Headers(peer_state_id);
+        let _: bool = ctxt.net.push_internal_message(message, addr);
+        Ok(())
+    }
+
     fn handle_response(
         ctxt: &NetTaskContext,
-        // Attempt to switch to a descendant tip once a body has been
-        // stored, if all other ancestor bodies are available.
-        // Each descendant tip maps to the peers that sent that tip.
-        descendant_tips: &mut HashMap<
-            crate::types::BlockHash,
-            HashMap<Tip, HashSet<SocketAddr>>,
-        >,
+        descendant_tips: &mut DescendantTips,
         new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
         addr: SocketAddr,
         resp: PeerResponse,
@@ -465,224 +873,21 @@ impl NetTask {
             (
                 PeerRequest::GetBlock(
                     req @ peer_message::GetBlockRequest {
-                        block_hash,
-                        descendant_tip: Some(descendant_tip),
-                        ancestor,
-                        peer_state_id: Some(peer_state_id),
+                        descendant_tip: Some(_),
+                        peer_state_id: Some(_),
+                        ..
                     },
                 ),
                 ref resp @ PeerResponse::Block(ref block),
-            ) => {
-                if block.header.hash() != block_hash {
-                    // Invalid response
-                    tracing::warn!(
-                        %addr,
-                        ?req,
-                        ?resp,
-                        "Invalid response from peer; unexpected block hash"
-                    );
-                    let () = ctxt.net.remove_active_peer(addr);
-                    return Ok::<_, Error>(());
-                }
-                {
-                    let mut rwtxn =
-                        ctxt.env.write_txn().map_err(EnvError::from)?;
-                    let () = ctxt.archive.put_body(
-                        &mut rwtxn,
-                        block_hash,
-                        &block.body,
-                    )?;
-                    rwtxn.commit().map_err(RwTxnError::from)?;
-                }
-                // Notify the peer connection if all requested block bodies are
-                // now available
-                {
-                    let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
-                    let ancestor_height = if let Some(ancestor) = ancestor {
-                        Some(ctxt.archive.get_height(&rotxn, ancestor)?)
-                    } else {
-                        None
-                    };
-                    let earliest_missing_body = ctxt
-                        .archive
-                        .iter_missing_bodies(
-                            &rotxn,
-                            block_hash,
-                            ancestor_height.map_or(0, |height| height + 1),
-                        )
-                        .next()?;
-                    if let Some(earliest_missing_body) = earliest_missing_body {
-                        descendant_tips
-                            .entry(earliest_missing_body)
-                            .or_default()
-                            .entry(descendant_tip)
-                            .or_default()
-                            .insert(addr);
-                    } else {
-                        let message = PeerConnectionMessage::BodiesAvailable(
-                            peer_state_id,
-                        );
-                        let _: bool =
-                            ctxt.net.push_internal_message(message, addr);
-                    }
-                }
-                // Check if any new tips can be applied,
-                // and send new tip ready if so
-                {
-                    let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
-                    let tip = ctxt
-                        .state
-                        .try_get_tip(&rotxn)?
-                        .map(|tip_hash| {
-                            let bmm_verification = ctxt
-                                .archive
-                                .get_best_main_verification(&rotxn, tip_hash)?;
-                            Ok::<_, Error>(Tip {
-                                block_hash: tip_hash,
-                                main_block_hash: bmm_verification,
-                            })
-                        })
-                        .transpose()?;
-                    // Find the BMM verification that is an ancestor of
-                    // `main_descendant_tip`
-                    let main_block_hash = ctxt
-                        .archive
-                        .get_bmm_results(&rotxn, block_hash)?
-                        .into_iter()
-                        .map(Result::<_, Error>::Ok)
-                        .transpose_into_fallible()
-                        .find_map(|(main_block_hash, bmm_result)| {
-                            match bmm_result {
-                                BmmResult::Failed => Ok(None),
-                                BmmResult::Verified => {
-                                    if ctxt.archive.is_main_descendant(
-                                        &rotxn,
-                                        main_block_hash.get(),
-                                        descendant_tip.main_block_hash.get(),
-                                    )? {
-                                        Ok(Some(main_block_hash))
-                                    } else {
-                                        Ok(None)
-                                    }
-                                }
-                            }
-                        })?
-                        .unwrap();
-                    let block_tip = Tip {
-                        block_hash,
-                        main_block_hash,
-                    };
-
-                    if block.header.prev_side_hash
-                        == tip.map(|tip| tip.block_hash)
-                    {
-                        tracing::trace!(
-                            ?block_tip,
-                            %addr,
-                            "sending new tip ready, originating from peer"
-                        );
-
-                        let () = new_tip_ready_tx
-                            .unbounded_send((block_tip, Some(addr), None))
-                            .map_err(|err| {
-                                Error::SendNewTipReady(err.into_send_error())
-                            })?;
-                    }
-                    let Some(block_descendant_tips) =
-                        descendant_tips.remove(&block_hash)
-                    else {
-                        return Ok(());
-                    };
-                    for (descendant_tip, sources) in block_descendant_tips {
-                        let common_ancestor_height = if let Some(tip) = tip
-                            && let Some(common_ancestor) =
-                                ctxt.archive.last_common_ancestor(
-                                    &rotxn,
-                                    descendant_tip.block_hash,
-                                    tip.block_hash,
-                                )? {
-                            Some(
-                                ctxt.archive
-                                    .get_height(&rotxn, common_ancestor)?,
-                            )
-                        } else {
-                            None
-                        };
-                        let earliest_missing_body = ctxt
-                            .archive
-                            .iter_missing_bodies(
-                                &rotxn,
-                                descendant_tip.block_hash,
-                                common_ancestor_height
-                                    .map_or(0, |height| height + 1),
-                            )
-                            .next()?;
-                        // If a better tip is ready, send a notification
-                        'better_tip: {
-                            let next_tip = if let Some(earliest_missing_body) =
-                                earliest_missing_body
-                            {
-                                descendant_tips
-                                    .entry(earliest_missing_body)
-                                    .or_default()
-                                    .entry(descendant_tip)
-                                    .or_default()
-                                    .extend(sources.iter().cloned());
-
-                                // Parent of the earlist missing body
-                                ctxt.archive
-                                    .get_header(&rotxn, earliest_missing_body)?
-                                    .prev_side_hash
-                                    .map(|tip_hash| {
-                                        let bmm_verification = ctxt
-                                            .archive
-                                            .get_best_main_verification(
-                                                &rotxn, tip_hash,
-                                            )?;
-                                        Ok::<_, Error>(Tip {
-                                            block_hash: tip_hash,
-                                            main_block_hash: bmm_verification,
-                                        })
-                                    })
-                                    .transpose()?
-                            } else {
-                                Some(descendant_tip)
-                            };
-                            let Some(next_tip) = next_tip else {
-                                break 'better_tip;
-                            };
-                            if let Some(tip) = tip
-                                && ctxt
-                                    .archive
-                                    .better_tip(&rotxn, tip, next_tip)?
-                                    != Some(next_tip)
-                            {
-                                break 'better_tip;
-                            } else {
-                                tracing::debug!(
-                                    new_tip = ?next_tip,
-                                    "sending new tip ready to sources"
-                                );
-                                for addr in sources {
-                                    tracing::trace!(%addr, new_tip = ?next_tip, "sending new tip ready");
-                                    let () = new_tip_ready_tx
-                                        .unbounded_send((
-                                            next_tip,
-                                            Some(addr),
-                                            None,
-                                        ))
-                                        .map_err(|err| {
-                                            Error::SendNewTipReady(
-                                                err.into_send_error(),
-                                            )
-                                        })?;
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(())
-            }
+            ) => Self::handle_block_response(
+                ctxt,
+                descendant_tips,
+                new_tip_ready_tx,
+                addr,
+                req,
+                resp,
+                block,
+            ),
             (
                 PeerRequest::GetBlock(peer_message::GetBlockRequest {
                     block_hash: req_block_hash,
@@ -696,110 +901,14 @@ impl NetTask {
             ) if req_block_hash == resp_block_hash => Ok(()),
             (
                 PeerRequest::GetHeaders(
-                    ref req @ peer_message::GetHeadersRequest {
-                        ref start,
-                        end,
-                        height: Some(height),
-                        peer_state_id: Some(peer_state_id),
+                    req @ peer_message::GetHeadersRequest {
+                        height: Some(_),
+                        peer_state_id: Some(_),
+                        ..
                     },
                 ),
                 PeerResponse::Headers(headers),
-            ) => {
-                // check that the end header is as requested
-                let Some(end_header) = headers.last() else {
-                    tracing::warn!(%addr, ?req, "Invalid response from peer; missing end header");
-                    let () = ctxt.net.remove_active_peer(addr);
-                    return Ok(());
-                };
-                let end_header_hash = end_header.hash();
-                if end_header_hash != end {
-                    tracing::warn!(%addr, ?req, ?end_header,"Invalid response from peer; unexpected end header");
-                    let () = ctxt.net.remove_active_peer(addr);
-                    return Ok(());
-                }
-                // Must be at least one header due to previous check
-                let start_hash = headers.first().unwrap().prev_side_hash;
-                // check that the first header is after a start block
-                if let Some(start_hash) = start_hash
-                    && !start.contains(&start_hash)
-                {
-                    tracing::warn!(%addr, ?req, %start_hash, "Invalid response from peer; invalid start hash");
-                    let () = ctxt.net.remove_active_peer(addr);
-                    return Ok(());
-                }
-                // check that the end header height is as expected
-                {
-                    let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
-                    let start_height = if let Some(start_hash) = start_hash {
-                        Some(ctxt.archive.get_height(&rotxn, start_hash)?)
-                    } else {
-                        None
-                    };
-                    let end_height = match start_height {
-                        Some(start_height) => {
-                            start_height + headers.len() as u32
-                        }
-                        None => headers.len() as u32 - 1,
-                    };
-                    if end_height != height {
-                        tracing::warn!(%addr, ?req, ?start_hash, "Invalid response from peer; invalid end height");
-                        let () = ctxt.net.remove_active_peer(addr);
-                        return Ok(());
-                    }
-                }
-                // check that headers are sequential based on prev_side_hash,
-                // and no header builds on an invalidated block.
-                {
-                    let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
-                    let mut prev_side_hash = start_hash;
-                    for header in &headers {
-                        if header.prev_side_hash != prev_side_hash {
-                            tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; non-sequential headers");
-                            let () = ctxt.net.remove_active_peer(addr);
-                            return Ok(());
-                        }
-                        if ctxt
-                            .archive
-                            .invalidated_block(&rotxn, &header.hash())?
-                        {
-                            tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; invalidated block header");
-                            let () = ctxt.net.remove_active_peer(addr);
-                            return Ok(());
-                        }
-                        prev_side_hash = Some(header.hash());
-                    }
-                }
-                // Store new headers
-                let () = tokio::task::block_in_place(|| {
-                    let mut rwtxn =
-                        ctxt.env.write_txn().map_err(EnvError::from)?;
-                    for header in &headers {
-                        let block_hash = header.hash();
-                        if ctxt
-                            .archive
-                            .try_get_header(&rwtxn, block_hash)?
-                            .is_none()
-                        {
-                            if let Some(parent) = header.prev_side_hash
-                                && ctxt
-                                    .archive
-                                    .try_get_header(&rwtxn, parent)?
-                                    .is_none()
-                            {
-                                break;
-                            } else {
-                                ctxt.archive.put_header(&mut rwtxn, header)?;
-                            }
-                        }
-                    }
-                    rwtxn.commit().map_err(RwTxnError::from)?;
-                    Ok::<_, Error>(())
-                })?;
-                // Notify peer connection that headers are available
-                let message = PeerConnectionMessage::Headers(peer_state_id);
-                let _: bool = ctxt.net.push_internal_message(message, addr);
-                Ok(())
-            }
+            ) => Self::handle_headers_response(ctxt, addr, req, headers),
             (
                 PeerRequest::GetHeaders(peer_message::GetHeadersRequest {
                     start: _,
@@ -889,68 +998,310 @@ impl NetTask {
         Ok(())
     }
 
-    async fn run(mut self) -> Result<(), Error> {
-        tracing::debug!("starting net task");
-        #[derive(Debug)]
-        enum MailboxItem {
-            AcceptConnection(
-                Result<
-                    Option<SocketAddr>,
-                    <net::error::AcceptConnection as Split>::Fatal,
-                >,
-            ),
-            MainchainBlockEvent(MainchainBlockEvent),
-            // Apply new tip from peer or self.
-            // An optional oneshot sender can be used receive the result of
-            // attempting to reorg to the new tip, on the corresponding oneshot
-            // receiver.
-            NewTipReady(Tip, Option<SocketAddr>, Option<oneshot::Sender<bool>>),
-            PeerInfo(Option<(SocketAddr, Option<PeerConnectionInfo>)>),
-            // Signal to reconnect to a peer
-            ReconnectPeer(ResolvedPeerAddress),
-        }
+    fn accept_connections(
+        env: sneed::Env<heed::WithoutTls>,
+        net: Net,
+    ) -> impl futures::Stream<Item = MailboxItem> {
         // Handshakes run concurrently: a peer that abandons one must not
         // keep the others waiting until it times out.
-        let accept_connections =
-            stream::unfold(Some(self.ctxt.net.clone()), |net| async move {
-                let net = net?;
-                match net.next_incoming().await {
-                    Ok(incoming) => {
-                        Some((Ok((net.clone(), incoming)), Some(net)))
+        stream::unfold(Some(net), |net| async move {
+            let net = net?;
+            match net.next_incoming().await {
+                Ok(incoming) => Some((Ok((net.clone(), incoming)), Some(net))),
+                // The endpoint is gone: report it once, then end.
+                Err(err) => Some((Err(err), None)),
+            }
+        })
+        .map(move |next| {
+            let env = env.clone();
+            async move {
+                match next {
+                    Ok((net, incoming)) => {
+                        net.accept_incoming(env, incoming).await
                     }
-                    // The endpoint is gone: report it once, then end.
-                    Err(err) => Some((Err(err), None)),
+                    Err(err) => Err(err),
                 }
-            })
-            .map(|next| {
-                let env = self.ctxt.env.clone();
-                async move {
-                    match next {
-                        Ok((net, incoming)) => {
-                            net.accept_incoming(env, incoming).await
-                        }
-                        Err(err) => Err(err),
-                    }
-                    .into_nested()
-                }
-            })
-            .buffer_unordered(net::MAX_CONCURRENT_HANDSHAKES)
-            .filter_map(async |item| match item {
-                Ok(Ok(maybe_socket_addr)) => Some(Ok(maybe_socket_addr)),
-                Ok(Err(non_fatal_err)) => {
-                    // type the error explicitly
-                    let non_fatal_err:
+                .into_nested()
+            }
+        })
+        .buffer_unordered(net::MAX_CONCURRENT_HANDSHAKES)
+        .filter_map(async |item| match item {
+            Ok(Ok(maybe_socket_addr)) => Some(Ok(maybe_socket_addr)),
+            Ok(Err(non_fatal_err)) => {
+                // type the error explicitly
+                let non_fatal_err:
                     <net::error::AcceptConnection as Split>::Jfyi =
                     non_fatal_err;
-                    tracing::error!(
-                        "Failed to accept connection: {:#}",
-                        ErrorChain::new(&non_fatal_err)
-                    );
-                    None
+                tracing::error!(
+                    "Failed to accept connection: {:#}",
+                    ErrorChain::new(&non_fatal_err)
+                );
+                None
+            }
+            Err(fatal_err) => Some(Err(fatal_err)),
+        })
+        .map(MailboxItem::AcceptConnection)
+    }
+
+    fn handle_new_tip_ready(
+        ctxt: &NetTaskContext,
+        new_tip: Tip,
+        addr: Option<SocketAddr>,
+        resp_tx: Option<oneshot::Sender<bool>>,
+    ) -> Result<(), Error> {
+        let reorg_result = task::block_in_place(|| {
+            {
+                let rotxn = ctxt
+                    .env
+                    .read_txn()
+                    .map_err(|err| Error::DbEnv(err.into()))?;
+                if !ctxt
+                    .archive
+                    .side_tips()
+                    .sidechain_tips()
+                    .contains_key(&rotxn, &new_tip.block_hash)
+                    .map_err(archive::Error::from)?
+                {
+                    return Ok(false);
                 }
-                Err(fatal_err) => Some(Err(fatal_err)),
-            })
-            .map(MailboxItem::AcceptConnection);
+                {
+                    let Some(side_tips_tip) = ctxt
+                        .archive
+                        .side_tips()
+                        .get_mainchain_tip(&rotxn)
+                        .map_err(archive::Error::from)?
+                        .try_block_hash()
+                    else {
+                        return Ok(false);
+                    };
+                    if !ctxt.archive.is_main_descendant(
+                        &rotxn,
+                        new_tip.main_block_hash.get(),
+                        side_tips_tip.get(),
+                    )? {
+                        return Ok(false);
+                    }
+                }
+            }
+            reorg_to_tip(
+                &ctxt.env,
+                &ctxt.archive,
+                &ctxt.net.batch_verification_ctxt,
+                &ctxt.mempool,
+                &ctxt.state,
+                new_tip,
+            )
+        })
+        .into_nested()?;
+        let reorg_applied = match reorg_result {
+            Ok(applied) => applied,
+            // an invalid block must not kill the net task; drop the
+            // peer and keep running
+            Err(err) => {
+                tracing::warn!(
+                    ?new_tip,
+                    ?addr,
+                    err = format!("{:#}", ErrorChain::new(&err)),
+                    "rejecting invalid tip from peer"
+                );
+                if let Some(addr) = addr {
+                    let () = ctxt.net.remove_active_peer(addr);
+                }
+                false
+            }
+        };
+        if let Some(resp_tx) = resp_tx {
+            let () = resp_tx
+                .send(reorg_applied)
+                .map_err(|_| Error::SendReorgResultOneshot)?;
+        }
+        Ok(())
+    }
+
+    fn handle_peer_connection_error(
+        ctxt: &NetTaskContext,
+        reconnect_peer_spawner: &join_set::Spawner<ResolvedPeerAddress>,
+        reconnect_backoff: &mut HashMap<PeerAddress, ReconnectBackoff>,
+        rng: &mut ChaCha20Rng,
+        addr: SocketAddr,
+        err: net::PeerConnectionError,
+        resolved_peer_addr: ResolvedPeerAddress,
+    ) {
+        const RECONNECT_DELAY: Duration = Duration::from_secs(10);
+        let err_msg = format!("{:#}", ErrorChain::new(&err));
+        tracing::error!(
+            %addr,
+            err = err_msg,
+            "Peer connection error",
+        );
+        let conn_info =
+            ctxt.net
+                .try_with_active_peer_connection(addr, |conn_handle| {
+                    (
+                        conn_handle.received_msg_successfully(),
+                        conn_handle.is_outbound(),
+                    )
+                });
+        let () = ctxt.net.remove_active_peer(addr);
+        let Some((received_msg_successfully, outbound)) = conn_info else {
+            return;
+        };
+        // Leave reconnecting to the side that dialed.
+        // The address of an inbound peer is its source
+        // address; dialing it back collides with the
+        // peer's own reconnect, and would save the
+        // address to known peers.
+        if !outbound {
+            tracing::debug!(
+                %addr,
+                "inbound peer disconnected, not reconnecting"
+            );
+            return;
+        }
+        // Attempt to reconnect if a valid message was
+        // received successfully
+        if received_msg_successfully && err.may_reconnect() {
+            let delay = reconnect_backoff
+                .entry(resolved_peer_addr.as_peer_address().to_owned())
+                .or_default()
+                .next_delay(Instant::now(), rng);
+            tracing::info!(
+                %addr,
+                ?delay,
+                "reconnecting to peer after delay"
+            );
+            reconnect_peer_spawner.spawn(async move {
+                tokio::time::sleep(delay).await;
+                resolved_peer_addr
+            });
+        } else if let (_, Some(resolved_peer_addr)) =
+            resolved_peer_addr.pop_first_ip_addr()
+        {
+            reconnect_peer_spawner.spawn(async move {
+                tokio::time::sleep(RECONNECT_DELAY).await;
+                resolved_peer_addr
+            });
+        }
+    }
+
+    fn handle_new_transaction(
+        ctxt: &NetTaskContext,
+        addr: SocketAddr,
+        mut new_tx: AuthorizedTransaction,
+    ) -> Result<(), Error> {
+        let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
+        let () = ctxt
+            .state
+            .regenerate_proof(&rwtxn, &mut new_tx.transaction)?;
+        match ctxt.mempool.put(&mut rwtxn, &new_tx) {
+            Ok(()) => (),
+            // Peers relay to all their peers, so the same
+            // transaction routinely arrives more than once,
+            // and a conflicting one can arrive from another
+            // peer. Not relaying it stops it circulating.
+            Err(mempool::Error::UtxoDoubleSpent) => {
+                tracing::debug!(
+                    txid = %new_tx.transaction.txid(),
+                    %addr,
+                    "ignoring transaction that conflicts with the mempool"
+                );
+                return Ok(());
+            }
+            Err(err) => return Err(err.into()),
+        }
+        rwtxn.commit().map_err(RwTxnError::from)?;
+        // broadcast
+        let () = ctxt.net.push_tx(HashSet::from_iter([addr]), &new_tx);
+        Ok(())
+    }
+
+    fn handle_reconnect_peer(
+        ctxt: &NetTaskContext,
+        resolved_peer_address: ResolvedPeerAddress,
+    ) {
+        let peer_address = resolved_peer_address.as_peer_address().to_owned();
+        match ctxt
+            .net
+            .connect_peer(ctxt.env.clone(), resolved_peer_address)
+        {
+            Ok(()) => (),
+            Err(err) => {
+                tracing::error!(
+                    %peer_address,
+                    "Failed to connect to peer: {:#}",
+                    ErrorChain::new(&err)
+                )
+            }
+        }
+    }
+
+    fn handle_peer_connection_info(
+        ctxt: &NetTaskContext,
+        descendant_tips: &mut DescendantTips,
+        new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
+        reconnect_peer_spawner: &join_set::Spawner<ResolvedPeerAddress>,
+        reconnect_backoff: &mut HashMap<PeerAddress, ReconnectBackoff>,
+        rng: &mut ChaCha20Rng,
+        peer: (SocketAddr, PeerConnectionInfo),
+    ) -> Result<(), Error> {
+        let (addr, peer_info) = peer;
+        tracing::trace!(%addr, ?peer_info, "mailbox item: received PeerInfo");
+        match peer_info {
+            PeerConnectionInfo::Error {
+                err,
+                resolved_peer_addr,
+            } => Self::handle_peer_connection_error(
+                ctxt,
+                reconnect_peer_spawner,
+                reconnect_backoff,
+                rng,
+                addr,
+                err,
+                resolved_peer_addr,
+            ),
+            PeerConnectionInfo::NewTipReady(new_tip) => {
+                tracing::debug!(
+                    ?new_tip,
+                    %addr,
+                    "mailbox item: received NewTipReady from peer, sending on channel"
+                );
+                new_tip_ready_tx
+                    .unbounded_send((new_tip, Some(addr), None))
+                    .map_err(|err| {
+                        Error::SendNewTipReady(err.into_send_error())
+                    })?;
+            }
+            PeerConnectionInfo::NewTransaction(new_tx) => {
+                let () = Self::handle_new_transaction(ctxt, addr, new_tx)?;
+            }
+            PeerConnectionInfo::Response(boxed) => {
+                let (resp, req) = *boxed;
+                tracing::trace!(
+                    resp = format!("{resp:#?}"),
+                    req = format!("{req:#?}"),
+                    "mail box: received PeerConnectionInfo::Response"
+                );
+                let () = task::block_in_place(|| {
+                    Self::handle_response(
+                        ctxt,
+                        descendant_tips,
+                        new_tip_ready_tx,
+                        addr,
+                        resp,
+                        req,
+                    )
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn run(mut self) -> Result<(), Error> {
+        tracing::debug!("starting net task");
+        let accept_connections = Self::accept_connections(
+            self.ctxt.env.clone(),
+            self.ctxt.net.clone(),
+        );
         let mainchain_task_event_stream = self
             .mainchain_task_event_rx
             .map(MailboxItem::MainchainBlockEvent);
@@ -970,13 +1321,7 @@ impl NetTask {
             peer_info_stream.boxed(),
             reconnect_peer_stream.boxed(),
         ]);
-        // Attempt to switch to a descendant tip once a body has been
-        // stored, if all other ancestor bodies are available.
-        // Each descendant tip maps to the peers that sent that tip.
-        let mut descendant_tips = HashMap::<
-            crate::types::BlockHash,
-            HashMap<Tip, HashSet<SocketAddr>>,
-        >::new();
+        let mut descendant_tips = DescendantTips::new();
         // Backoff state for peers that this node dialed
         let mut reconnect_backoff =
             HashMap::<PeerAddress, ReconnectBackoff>::new();
@@ -1007,75 +1352,9 @@ impl NetTask {
                         Self::handle_mainchain_block_event(&self.ctxt, event)?;
                 }
                 MailboxItem::NewTipReady(new_tip, addr, resp_tx) => {
-                    let reorg_result = task::block_in_place(|| {
-                        {
-                            let rotxn = self
-                                .ctxt
-                                .env
-                                .read_txn()
-                                .map_err(|err| Error::DbEnv(err.into()))?;
-                            if !self
-                                .ctxt
-                                .archive
-                                .side_tips()
-                                .sidechain_tips()
-                                .contains_key(&rotxn, &new_tip.block_hash)
-                                .map_err(archive::Error::from)?
-                            {
-                                return Ok(false);
-                            }
-                            {
-                                let Some(side_tips_tip) = self
-                                    .ctxt
-                                    .archive
-                                    .side_tips()
-                                    .get_mainchain_tip(&rotxn)
-                                    .map_err(archive::Error::from)?
-                                    .try_block_hash()
-                                else {
-                                    return Ok(false);
-                                };
-                                if !self.ctxt.archive.is_main_descendant(
-                                    &rotxn,
-                                    new_tip.main_block_hash.get(),
-                                    side_tips_tip.get(),
-                                )? {
-                                    return Ok(false);
-                                }
-                            }
-                        }
-                        reorg_to_tip(
-                            &self.ctxt.env,
-                            &self.ctxt.archive,
-                            &self.ctxt.net.batch_verification_ctxt,
-                            &self.ctxt.mempool,
-                            &self.ctxt.state,
-                            new_tip,
-                        )
-                    })
-                    .into_nested()?;
-                    let reorg_applied = match reorg_result {
-                        Ok(applied) => applied,
-                        // an invalid block must not kill the net task; drop the
-                        // peer and keep running
-                        Err(err) => {
-                            tracing::warn!(
-                                ?new_tip,
-                                ?addr,
-                                err = format!("{:#}", ErrorChain::new(&err)),
-                                "rejecting invalid tip from peer"
-                            );
-                            if let Some(addr) = addr {
-                                let () = self.ctxt.net.remove_active_peer(addr);
-                            }
-                            false
-                        }
-                    };
-                    if let Some(resp_tx) = resp_tx {
-                        let () = resp_tx
-                            .send(reorg_applied)
-                            .map_err(|_| Error::SendReorgResultOneshot)?;
-                    }
+                    let () = Self::handle_new_tip_ready(
+                        &self.ctxt, new_tip, addr, resp_tx,
+                    )?;
                 }
                 MailboxItem::PeerInfo(None) => {
                     return Err(Error::PeerInfoRxClosed);
@@ -1086,163 +1365,21 @@ impl NetTask {
                     let () = self.ctxt.net.remove_active_peer(addr);
                 }
                 MailboxItem::PeerInfo(Some((addr, Some(peer_info)))) => {
-                    tracing::trace!(%addr, ?peer_info, "mailbox item: received PeerInfo");
-                    match peer_info {
-                        PeerConnectionInfo::Error {
-                            err,
-                            resolved_peer_addr,
-                        } => {
-                            const RECONNECT_DELAY: Duration =
-                                Duration::from_secs(10);
-                            let err_msg =
-                                format!("{:#}", ErrorChain::new(&err));
-                            tracing::error!(
-                                %addr,
-                                err = err_msg,
-                                "Peer connection error",
-                            );
-                            let conn_info =
-                                self.ctxt.net.try_with_active_peer_connection(
-                                    addr,
-                                    |conn_handle| {
-                                        (
-                                            conn_handle
-                                                .received_msg_successfully(),
-                                            conn_handle.is_outbound(),
-                                        )
-                                    },
-                                );
-                            let () = self.ctxt.net.remove_active_peer(addr);
-                            let Some((received_msg_successfully, outbound)) =
-                                conn_info
-                            else {
-                                continue;
-                            };
-                            // Leave reconnecting to the side that dialed.
-                            // The address of an inbound peer is its source
-                            // address; dialing it back collides with the
-                            // peer's own reconnect, and would save the
-                            // address to known peers.
-                            if !outbound {
-                                tracing::debug!(
-                                    %addr,
-                                    "inbound peer disconnected, not reconnecting"
-                                );
-                                continue;
-                            }
-                            // Attempt to reconnect if a valid message was
-                            // received successfully
-                            if received_msg_successfully && err.may_reconnect()
-                            {
-                                let delay = reconnect_backoff
-                                    .entry(
-                                        resolved_peer_addr
-                                            .as_peer_address()
-                                            .to_owned(),
-                                    )
-                                    .or_default()
-                                    .next_delay(Instant::now(), &mut self.rng);
-                                tracing::info!(
-                                    %addr,
-                                    ?delay,
-                                    "reconnecting to peer after delay"
-                                );
-                                reconnect_peer_spawner.spawn(async move {
-                                    tokio::time::sleep(delay).await;
-                                    resolved_peer_addr
-                                });
-                            } else if let (_, Some(resolved_peer_addr)) =
-                                resolved_peer_addr.pop_first_ip_addr()
-                            {
-                                reconnect_peer_spawner.spawn(async move {
-                                    tokio::time::sleep(RECONNECT_DELAY).await;
-                                    resolved_peer_addr
-                                });
-                            }
-                        }
-                        PeerConnectionInfo::NewTipReady(new_tip) => {
-                            tracing::debug!(
-                                ?new_tip,
-                                %addr,
-                                "mailbox item: received NewTipReady from peer, sending on channel"
-                            );
-                            self.new_tip_ready_tx
-                                .unbounded_send((new_tip, Some(addr), None))
-                                .map_err(|err| {
-                                    Error::SendNewTipReady(
-                                        err.into_send_error(),
-                                    )
-                                })?;
-                        }
-                        PeerConnectionInfo::NewTransaction(mut new_tx) => {
-                            let mut rwtxn = self
-                                .ctxt
-                                .env
-                                .write_txn()
-                                .map_err(EnvError::from)?;
-                            let () = self.ctxt.state.regenerate_proof(
-                                &rwtxn,
-                                &mut new_tx.transaction,
-                            )?;
-                            match self.ctxt.mempool.put(&mut rwtxn, &new_tx) {
-                                Ok(()) => (),
-                                // Peers relay to all their peers, so the same
-                                // transaction routinely arrives more than once,
-                                // and a conflicting one can arrive from another
-                                // peer. Not relaying it stops it circulating.
-                                Err(mempool::Error::UtxoDoubleSpent) => {
-                                    tracing::debug!(
-                                        txid = %new_tx.transaction.txid(),
-                                        %addr,
-                                        "ignoring transaction that conflicts with the mempool"
-                                    );
-                                    continue;
-                                }
-                                Err(err) => return Err(err.into()),
-                            }
-                            rwtxn.commit().map_err(RwTxnError::from)?;
-                            // broadcast
-                            let () = self
-                                .ctxt
-                                .net
-                                .push_tx(HashSet::from_iter([addr]), &new_tx);
-                        }
-                        PeerConnectionInfo::Response(boxed) => {
-                            let (resp, req) = *boxed;
-                            tracing::trace!(
-                                resp = format!("{resp:#?}"),
-                                req = format!("{req:#?}"),
-                                "mail box: received PeerConnectionInfo::Response"
-                            );
-                            let () = tokio::task::block_in_place(|| {
-                                Self::handle_response(
-                                    &self.ctxt,
-                                    &mut descendant_tips,
-                                    &self.new_tip_ready_tx,
-                                    addr,
-                                    resp,
-                                    req,
-                                )
-                            })?;
-                        }
-                    }
+                    let () = Self::handle_peer_connection_info(
+                        &self.ctxt,
+                        &mut descendant_tips,
+                        &self.new_tip_ready_tx,
+                        &reconnect_peer_spawner,
+                        &mut reconnect_backoff,
+                        &mut self.rng,
+                        (addr, peer_info),
+                    )?;
                 }
                 MailboxItem::ReconnectPeer(resolved_peer_address) => {
-                    let peer_address =
-                        resolved_peer_address.as_peer_address().to_owned();
-                    match self.ctxt.net.connect_peer(
-                        self.ctxt.env.clone(),
+                    Self::handle_reconnect_peer(
+                        &self.ctxt,
                         resolved_peer_address,
-                    ) {
-                        Ok(()) => (),
-                        Err(err) => {
-                            tracing::error!(
-                                %peer_address,
-                                "Failed to connect to peer: {:#}",
-                                ErrorChain::new(&err)
-                            )
-                        }
-                    }
+                    );
                 }
             }
         }
