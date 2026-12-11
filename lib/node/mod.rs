@@ -444,6 +444,15 @@ where
         Ok(height)
     }
 
+    /// Next sidechain block height and mainchain tip height, the heights at
+    /// which wallet coins are checked for maturity.
+    pub fn get_spend_heights(&self) -> Result<(u32, u32), Error> {
+        let spend_height =
+            self.try_get_height()?.map_or(0, |height| height + 1);
+        let main_height = self.try_get_mainchain_tip_height()?.unwrap_or(0);
+        Ok((spend_height, main_height))
+    }
+
     pub fn get_tip_accumulator(&self) -> Result<Accumulator, Error> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         Ok(self.state.get_accumulator(&rotxn)?)
