@@ -38,6 +38,7 @@ mod mainchain_task;
 use mainchain_task::MainchainTaskHandle;
 mod net_task;
 use net_task::NetTaskHandle;
+mod reorg;
 
 #[derive(Debug)]
 pub struct Config {
@@ -305,7 +306,7 @@ where
         // re-org if necessary
         if in_active_chain {
             while self.state.try_get_tip(&rwtxn)? != header.prev_side_hash {
-                net_task::disconnect_tip_(
+                reorg::disconnect_tip(
                     &mut rwtxn,
                     &self.archive,
                     &self.mempool,
