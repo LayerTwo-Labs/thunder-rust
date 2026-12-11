@@ -376,7 +376,12 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
 #[async_trait]
 impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     async fn balance(&self) -> RpcResult<Balance> {
-        self.app.wallet.get_balance().map_err(custom_err)
+        let (spend_height, main_height) =
+            self.app.node.get_spend_heights().map_err(custom_err)?;
+        self.app
+            .wallet
+            .get_balance(spend_height, main_height)
+            .map_err(custom_err)
     }
 
     async fn create_deposit(
@@ -406,18 +411,8 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     ) -> RpcResult<Txid> {
         let accumulator =
             self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let spend_height = self
-            .app
-            .node
-            .try_get_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
+        let (spend_height, main_height) =
+            self.app.node.get_spend_heights().map_err(custom_err)?;
         let tx = self
             .app
             .wallet
@@ -449,18 +444,8 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
             .collect();
         let accumulator =
             self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let spend_height = self
-            .app
-            .node
-            .try_get_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
+        let (spend_height, main_height) =
+            self.app.node.get_spend_heights().map_err(custom_err)?;
         let tx = self
             .app
             .wallet
@@ -486,18 +471,8 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
     ) -> RpcResult<Txid> {
         let accumulator =
             self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let spend_height = self
-            .app
-            .node
-            .try_get_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
+        let (spend_height, main_height) =
+            self.app.node.get_spend_heights().map_err(custom_err)?;
         let tx = self
             .app
             .wallet

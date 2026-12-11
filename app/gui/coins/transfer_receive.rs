@@ -17,9 +17,7 @@ fn create_transfer(
     fee: bitcoin::Amount,
 ) -> anyhow::Result<()> {
     let accumulator = app.node.get_tip_accumulator()?;
-    let spend_height =
-        app.node.try_get_height()?.map_or(0, |height| height + 1);
-    let main_height = app.node.try_get_mainchain_tip_height()?.unwrap_or(0);
+    let (spend_height, main_height) = app.node.get_spend_heights()?;
     let tx = app.wallet.create_transaction(
         &accumulator,
         spend_height,
