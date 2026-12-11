@@ -74,8 +74,14 @@ pub enum Error {
         "wallet does not have a seed (set with RPC `set-seed-from-mnemonic`)"
     )]
     NoSeed,
-    #[error("not enough funds")]
-    NotEnoughFunds,
+    #[error(
+        "not enough funds: need {needed}, spendable {spendable} ({immature} still maturing)"
+    )]
+    NotEnoughFunds {
+        needed: bitcoin::Amount,
+        spendable: bitcoin::Amount,
+        immature: bitcoin::Amount,
+    },
     #[error("no transfer destination")]
     NoTransferDestination,
     #[error("utxo does not exist")]
@@ -423,31 +429,16 @@ impl Wallet {
 
         let mut selected = HashMap::new();
         let mut total = bitcoin::Amount::ZERO;
+        let mut immature = bitcoin::Amount::ZERO;
         for (outpoint_key, output) in &utxos {
             let outpoint: OutPoint = outpoint_key.into();
-            match outpoint {
-                OutPoint::Coinbase { txid, vout: _ } => {
-                    let coinbase_height =
-                        self.coinbase_height.get(&rotxn, &txid)?;
-                    if spend_height.checked_sub(coinbase_height).is_none_or(
-                        |height_diff| height_diff < COINBASE_MATURITY,
-                    ) {
-                        continue;
-                    }
-                }
-                OutPoint::Deposit(bitcoin::OutPoint { txid, vout: _ }) => {
-                    let deposit_height =
-                        self.deposit_mainchain_height.get(&rotxn, &txid)?;
-                    if main_height.checked_sub(deposit_height).is_none_or(
-                        |height_diff| height_diff < DEPOSIT_MATURITY,
-                    ) {
-                        continue;
-                    }
-                }
-                OutPoint::Regular { .. }
-                | OutPoint::UnsuccessfulWithdrawal { .. } => (),
-            }
             if output.content.is_withdrawal() {
+                continue;
+            }
+            if !self.is_mature(&rotxn, &outpoint, spend_height, main_height)? {
+                immature = immature
+                    .checked_add(output.get_value())
+                    .ok_or(AmountOverflowError)?;
                 continue;
             }
             if total > value {
@@ -459,9 +450,49 @@ impl Wallet {
             selected.insert(outpoint, output.clone());
         }
         if total < value {
-            return Err(Error::NotEnoughFunds);
+            return Err(Error::NotEnoughFunds {
+                needed: value,
+                spendable: total,
+                immature,
+            });
         }
         Ok((total, selected))
+    }
+
+    /// Whether `outpoint` is spendable at the given sidechain and mainchain
+    /// heights, matching consensus maturity rules. An output with no recorded
+    /// height counts as immature, so it shows as pending instead of failing
+    /// the balance.
+    fn is_mature(
+        &self,
+        rotxn: &RoTxn,
+        outpoint: &OutPoint,
+        spend_height: u32,
+        main_height: u32,
+    ) -> Result<bool, Error> {
+        let (height, created_height, maturity) = match outpoint {
+            OutPoint::Coinbase { txid, vout: _ } => (
+                spend_height,
+                self.coinbase_height
+                    .try_get(rotxn, txid)
+                    .map_err(DbError::from)?,
+                COINBASE_MATURITY,
+            ),
+            OutPoint::Deposit(bitcoin::OutPoint { txid, vout: _ }) => (
+                main_height,
+                self.deposit_mainchain_height
+                    .try_get(rotxn, txid)
+                    .map_err(DbError::from)?,
+                DEPOSIT_MATURITY,
+            ),
+            OutPoint::Regular { .. }
+            | OutPoint::UnsuccessfulWithdrawal { .. } => return Ok(true),
+        };
+        Ok(created_height.is_some_and(|created_height| {
+            height
+                .checked_sub(created_height)
+                .is_some_and(|height_diff| height_diff >= maturity)
+        }))
     }
 
     pub fn delete_utxos(&self, outpoints: &[OutPoint]) -> Result<(), Error> {
@@ -538,7 +569,13 @@ impl Wallet {
         Ok(())
     }
 
-    pub fn get_balance(&self) -> Result<Balance, Error> {
+    /// `available` counts only outputs spendable at the given sidechain and
+    /// mainchain heights (see [`Self::select_coins`]).
+    pub fn get_balance(
+        &self,
+        spend_height: u32,
+        main_height: u32,
+    ) -> Result<Balance, Error> {
         let mut balance = Balance::default();
         let txn = self.env.read_txn().map_err(EnvError::from)?;
         let () = self
@@ -546,13 +583,20 @@ impl Wallet {
             .iter(&txn)
             .map_err(DbError::from)?
             .map_err(|err| DbError::from(err).into())
-            .for_each(|(_, utxo)| {
+            .for_each(|(outpoint_key, utxo)| {
                 let value = utxo.get_value();
                 balance.total = balance
                     .total
                     .checked_add(value)
                     .ok_or(AmountOverflowError)?;
-                if !utxo.content.is_withdrawal() {
+                if !utxo.content.is_withdrawal()
+                    && self.is_mature(
+                        &txn,
+                        &outpoint_key.into(),
+                        spend_height,
+                        main_height,
+                    )?
+                {
                     balance.available = balance
                         .available
                         .checked_add(value)
@@ -798,6 +842,98 @@ mod tests {
         assert_eq!(addr3, addr4);
 
         // Clean up
+        let _unused = std::fs::remove_dir_all(&test_dir);
+        Ok(())
+    }
+
+    // Balance must only count coins that `select_coins` can spend.
+    #[test]
+    fn test_balance_excludes_immature() -> anyhow::Result<()> {
+        use bitcoin::hashes::Hash as _;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_nanos();
+        let test_dir = std::env::temp_dir()
+            .join(format!("thunder_test_wallet_maturity_{nanos}"));
+        let wallet = Wallet::new(&test_dir)?;
+
+        let sats = bitcoin::Amount::from_sat;
+        let value_output = |amount| Output {
+            address: Address::ALL_ZEROS,
+            content: OutputContent::Value(amount),
+        };
+        let coinbase_txid = CoinbaseTxid::from([1u8; 32]);
+        let deposit_txid = bitcoin::Txid::from_byte_array([2u8; 32]);
+        let coinbase = OutPoint::Coinbase {
+            txid: coinbase_txid,
+            vout: 0,
+        };
+        let deposit = OutPoint::Deposit(bitcoin::OutPoint {
+            txid: deposit_txid,
+            vout: 0,
+        });
+        let regular = OutPoint::Regular {
+            txid: [3u8; 32].into(),
+            vout: 0,
+        };
+        let withdrawal = OutPoint::Regular {
+            txid: [4u8; 32].into(),
+            vout: 0,
+        };
+        let withdrawal_output = Output {
+            address: Address::ALL_ZEROS,
+            content: OutputContent::Withdrawal {
+                value: sats(8_000),
+                main_fee: sats(0),
+                main_address: "1BvBMSEYstWetqTFn5Au4m4GFg7xJaNVN2".parse()?,
+            },
+        };
+        wallet.put_utxos(
+            &HashMap::from([(coinbase_txid, 10)]),
+            &HashMap::from([(deposit_txid, 100)]),
+            &HashMap::from([
+                (coinbase, value_output(sats(1_000))),
+                (deposit, value_output(sats(5_000))),
+                (regular, value_output(sats(2_000))),
+                (withdrawal, withdrawal_output),
+            ]),
+        )?;
+
+        // Coinbase and deposit both immature
+        let balance = wallet.get_balance(20, 120)?;
+        assert_eq!(balance.total, sats(16_000));
+        assert_eq!(balance.available, sats(2_000));
+        assert!(matches!(
+            wallet.select_coins(20, 120, sats(3_000)),
+            Err(Error::NotEnoughFunds { .. })
+        ));
+        assert_eq!(wallet.select_coins(20, 120, sats(2_000))?.0, sats(2_000));
+
+        // Deposit mature, coinbase not yet
+        let balance = wallet.get_balance(59, 150)?;
+        assert_eq!(balance.available, sats(7_000));
+
+        // Everything mature; withdrawal output never available
+        let balance = wallet.get_balance(60, 150)?;
+        assert_eq!(balance.total, sats(16_000));
+        assert_eq!(balance.available, sats(8_000));
+        assert_eq!(wallet.select_coins(60, 150, sats(8_000))?.0, sats(8_000));
+
+        // A coinbase with no recorded height reads as pending, not an error
+        let orphan = OutPoint::Coinbase {
+            txid: CoinbaseTxid::from([5u8; 32]),
+            vout: 0,
+        };
+        wallet.put_utxos(
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashMap::from([(orphan, value_output(sats(500)))]),
+        )?;
+        let balance = wallet.get_balance(60, 150)?;
+        assert_eq!(balance.total, sats(16_500));
+        assert_eq!(balance.available, sats(8_000));
+        assert_eq!(wallet.select_coins(60, 150, sats(8_000))?.0, sats(8_000));
+
         let _unused = std::fs::remove_dir_all(&test_dir);
         Ok(())
     }

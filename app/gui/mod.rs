@@ -107,10 +107,15 @@ impl BottomPanel {
         let rt_guard = initialized.app.runtime.enter();
         match initialized.wallet_updated.poll_next() {
             Some(Poll::Ready(())) => {
-                self.balance = match initialized.app.wallet.get_balance() {
+                let app = &initialized.app;
+                let balance = || -> anyhow::Result<_> {
+                    let (spend_height, main_height) =
+                        app.node.get_spend_heights()?;
+                    Ok(app.wallet.get_balance(spend_height, main_height)?)
+                };
+                self.balance = match balance() {
                     Ok(balance) => Some(Some(balance.total)),
                     Err(err) => {
-                        let err = anyhow::Error::from(err);
                         tracing::error!("Failed to update balance: {err:#}");
                         Some(None)
                     }
