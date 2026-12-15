@@ -26,15 +26,15 @@ use crate::{
 };
 
 #[derive(Debug)]
-struct ThunderNodes {
+pub(crate) struct ThunderNodes {
     /// Sidechain process that will be sending blocks
-    sender: PostSetup,
+    pub(crate) sender: PostSetup,
     /// The sidechain instance that will be syncing blocks
-    syncer: PostSetup,
+    pub(crate) syncer: PostSetup,
 }
 
 /// Initial setup for the test
-async fn setup(
+pub(crate) async fn setup(
     bin_paths: BinPaths,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
 ) -> anyhow::Result<(EnforcerPostSetup, ThunderNodes)> {

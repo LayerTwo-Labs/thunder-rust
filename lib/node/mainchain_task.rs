@@ -17,6 +17,7 @@ use futures::{
 use sneed::{EnvError, RwTxn, RwTxnError};
 use tokio::{
     spawn,
+    sync::watch,
     task::{self, JoinHandle},
 };
 
@@ -41,14 +42,14 @@ use crate::{
 
 /// Request data from the mainchain node
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub(super) enum Request {
+pub(in crate::node) enum Request {
     /// Request missing mainchain ancestor header/infos
     AncestorInfos(NonZeroBitcoinBlockHash),
 }
 
 /// Response indicating that a request has been fulfilled
 #[derive(Debug)]
-pub(super) enum Response {
+pub(in crate::node) enum Response {
     /// Response bool indicates if the requested header was available
     AncestorInfos(Result<bool, error::Response>),
 }
@@ -59,12 +60,19 @@ struct ContextMut<'a, Transport> {
     mainchain: &'a mut ValidatorClient<Transport>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SyncStatus {
+    NotSynced,
+    Synced,
+}
+
 struct MainchainTask<Transport = tonic::transport::Channel> {
-    env: sneed::Env<heed::WithoutTls>,
     archive: Archive,
+    env: sneed::Env<heed::WithoutTls>,
+    event_tx: UnboundedSender<MainchainBlockEvent>,
     mainchain: ValidatorClient<Transport>,
     request_rx: UnboundedReceiver<(Request, oneshot::Sender<Response>)>,
-    event_tx: UnboundedSender<MainchainBlockEvent>,
+    sync_status_tx: watch::Sender<SyncStatus>,
 }
 
 impl<Transport> MainchainTask<Transport>
@@ -509,6 +517,7 @@ where
                 source: Box::new(err),
             })?;
         }
+        self.sync_status_tx.send_replace(SyncStatus::Synced);
         enum MailboxItem {
             BlockEvent(proto::mainchain::Event),
             Request {
@@ -559,9 +568,10 @@ where
 /// Handle to the task to communicate with mainchain node.
 /// Task is aborted on drop.
 #[derive(Clone)]
-pub(super) struct MainchainTaskHandle {
-    task: Arc<JoinHandle<()>>,
+pub(in crate::node) struct MainchainTaskHandle {
     request_tx: mpsc::UnboundedSender<(Request, oneshot::Sender<Response>)>,
+    sync_status_rx: watch::Receiver<SyncStatus>,
+    task: Arc<JoinHandle<()>>,
 }
 
 impl MainchainTaskHandle {
@@ -578,19 +588,40 @@ impl MainchainTaskHandle {
     {
         let (request_tx, request_rx) = mpsc::unbounded();
         let (event_tx, event_rx) = mpsc::unbounded();
+        let (sync_status_tx, sync_status_rx) =
+            watch::channel(SyncStatus::NotSynced);
         let task = MainchainTask {
-            env,
             archive,
+            env,
+            event_tx,
             mainchain,
             request_rx,
-            event_tx,
+            sync_status_tx,
         };
         let task = spawn(supervise("Mainchain", task.run(), fatal_error_tx));
         let task_handle = MainchainTaskHandle {
-            task: Arc::new(task),
             request_tx,
+            sync_status_rx,
+            task: Arc::new(task),
         };
         (task_handle, event_rx)
+    }
+
+    pub fn ensure_synced(&self) -> Result<(), error::NotSynced> {
+        let sync_status = *self.sync_status_rx.borrow();
+        match sync_status {
+            SyncStatus::NotSynced => Err(error::NotSynced),
+            SyncStatus::Synced => Ok(()),
+        }
+    }
+
+    pub async fn wait_until_synced(&self) -> Result<(), error::NotSynced> {
+        let mut sync_status_rx = self.sync_status_rx.clone();
+        let _sync_status = sync_status_rx
+            .wait_for(|status| matches!(*status, SyncStatus::Synced))
+            .await
+            .map_err(|_| error::NotSynced)?;
+        Ok(())
     }
 
     /// Send a request, and receive the response on a oneshot receiver

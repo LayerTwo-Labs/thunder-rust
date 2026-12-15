@@ -7,7 +7,8 @@ use jsonrpsee::{
     types::ErrorObject,
 };
 use thunder::types::{
-    Address, Block, M6id, PointedOutput, SpentOutput, Txid, WithdrawalBundle,
+    Address, Block, M6id, NonZeroBitcoinBlockHash, PointedOutput, SpentOutput,
+    Txid, WithdrawalBundle,
     net::{Peer, PeerAddress},
     wallet::{Balance, TransferDests},
 };
@@ -78,16 +79,26 @@ impl rpc_api::open_api::RpcServer for RpcServerImpl<true> {
 #[async_trait]
 impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
     async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()> {
-        let resolved_addr = thunder::net::resolve_peer_address(
-            self.app.node.dns_resolver(),
-            addr,
-        )
-        .await
-        .map_err(custom_err)?;
+        let () = self
+            .app
+            .node
+            .wait_until_mainchain_synced()
+            .await
+            .map_err(custom_err)?;
+        let resolved_addr = self
+            .app
+            .node
+            .resolve_peer_address(addr)
+            .await
+            .map_err(custom_err)?;
         self.app
             .node
             .connect_peer(resolved_addr)
             .map_err(custom_err)
+    }
+
+    async fn disconnect_peer(&self, addr: SocketAddr) -> RpcResult<bool> {
+        Ok(self.app.node.disconnect_peer(addr))
     }
 
     async fn forget_peer(&self, addr: PeerAddress) -> RpcResult<()> {
@@ -264,6 +275,15 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .map(|(outpoint, output)| PointedOutput { outpoint, output })
             .collect();
         Ok(res)
+    }
+
+    async fn get_synced_mainchain_tip(
+        &self,
+    ) -> RpcResult<Option<NonZeroBitcoinBlockHash>> {
+        self.app
+            .node
+            .try_get_synced_mainchain_tip()
+            .map_err(custom_err)
     }
 
     async fn get_transaction(

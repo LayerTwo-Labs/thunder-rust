@@ -16,7 +16,7 @@ use tonic::transport::Channel;
 use crate::{
     archive::{self, Archive},
     mempool::{self, MemPool},
-    net::{DialKnownPeersHandle, Net},
+    net::Net,
     state::{self, State},
     types::{
         Accumulator, Address, AmountOverflowError, AmountUnderflowError,
@@ -118,7 +118,6 @@ where
 /// Handles for spawned tasks / task sets
 #[derive(Clone)]
 struct TaskHandles {
-    _dial_known_peers: Arc<DialKnownPeersHandle>,
     mainchain: MainchainTaskHandle,
     net: NetTaskHandle,
 }
@@ -217,13 +216,13 @@ where
                 fatal_error_tx.clone(),
             );
         let batch_verification_ctxt = BatchVerificationContext::new(rng);
-        let (net, peer_info_rx, dial_known_peers_handle) = Net::new(
-            runtime.handle(),
+        let (net, net_driver) = Net::new(
             &env,
             archive.clone(),
             batch_verification_ctxt,
             magic_bytes_override,
             network,
+            rng,
             state.clone(),
             bind_addr,
             add_peers,
@@ -233,16 +232,16 @@ where
             runtime,
             env.clone(),
             archive.clone(),
+            batch_verification_ctxt,
+            mainchain_task_handle.clone(),
             mainchain_task_event_rx,
             mempool.clone(),
             net.clone(),
-            peer_info_rx,
-            rng,
+            net_driver,
             state.clone(),
             fatal_error_tx,
         );
         let task_handles = TaskHandles {
-            _dial_known_peers: Arc::new(dial_known_peers_handle),
             mainchain: mainchain_task_handle,
             net: net_task_handle,
         };
@@ -280,10 +279,6 @@ where
         F: FnOnce(&mainchain::ValidatorClient<MainchainTransport>) -> Output,
     {
         f(&self.cusf_mainchain)
-    }
-
-    pub fn dns_resolver(&self) -> &Arc<hickory_resolver::TokioResolver> {
-        &self.net.dns_resolver
     }
 
     /// Invalidate a block.
@@ -339,19 +334,20 @@ where
         Tx: BorrowMut<AuthorizedTransaction>,
     {
         {
+            let () = self.task_handles.mainchain.ensure_synced()?;
             let mut rotxn = self.env.write_txn().map_err(EnvError::from)?;
             self.state.regenerate_proof(
                 &rotxn,
                 &mut transaction.borrow_mut().transaction,
             )?;
-            let main_tip = self
+            let main_tip_height = self
                 .archive
                 .side_tips()
                 .get_mainchain_tip(&rotxn)
-                .map_err(archive::Error::from)?;
-            let main_tip_height = self
-                .archive
-                .get_main_height(&rotxn, main_tip.block_hash())?;
+                .map_err(archive::Error::from)?
+                .tip_info
+                .ok_or(Error::MainchainNotSynced)?
+                .height;
             self.state.validate_transaction(
                 &rotxn,
                 &self.batch_verification_ctxt,
@@ -432,6 +428,27 @@ where
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let tip = self.state.try_get_tip(&rotxn)?;
         Ok(tip)
+    }
+
+    pub fn try_get_synced_mainchain_tip(
+        &self,
+    ) -> Result<Option<NonZeroBitcoinBlockHash>, Error> {
+        match self.task_handles.mainchain.ensure_synced() {
+            Ok(()) => (),
+            Err(error::mainchain_task::NotSynced) => return Ok(None),
+        }
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        let mainchain_tip = self
+            .archive
+            .side_tips()
+            .get_mainchain_tip(&rotxn)
+            .map_err(archive::Error::from)?;
+        Ok(mainchain_tip.try_block_hash())
+    }
+
+    pub async fn wait_until_mainchain_synced(&self) -> Result<(), Error> {
+        let () = self.task_handles.mainchain.wait_until_synced().await?;
+        Ok(())
     }
 
     pub fn try_get_mainchain_tip_height(&self) -> Result<Option<u32>, Error> {
@@ -575,20 +592,20 @@ where
         number: usize,
     ) -> Result<(Vec<Authorized<FilledTransaction>>, bitcoin::Amount), Error>
     {
+        let () = self.task_handles.mainchain.ensure_synced()?;
         let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
         let transactions = self.mempool.take(&rwtxn, number)?;
         let mut fee = bitcoin::Amount::ZERO;
         let mut returned_transactions = vec![];
         let mut spent_utxos = HashSet::new();
-        let main_tip_height = {
-            let main_tip = self
-                .archive
-                .side_tips()
-                .get_mainchain_tip(&rwtxn)
-                .map_err(archive::Error::from)?;
-            self.archive
-                .get_main_height(&rwtxn, main_tip.block_hash())?
-        };
+        let main_tip_height = self
+            .archive
+            .side_tips()
+            .get_mainchain_tip(&rwtxn)
+            .map_err(archive::Error::from)?
+            .tip_info
+            .ok_or(Error::MainchainNotSynced)?
+            .height;
         for transaction in transactions {
             let inputs: HashSet<_> =
                 transaction.transaction.inputs.iter().copied().collect();
@@ -757,23 +774,31 @@ where
         Ok(())
     }
 
+    pub async fn resolve_peer_address<S>(
+        &self,
+        peer_addr: PeerAddress<S>,
+    ) -> Result<ResolvedPeerAddress<S>, crate::net::error::ResolvePeerAddress>
+    where
+        S: std::fmt::Display,
+        for<'a> &'a S: hickory_resolver::proto::rr::IntoName,
+    {
+        self.net.resolve_peer_address(peer_addr).await
+    }
+
     pub fn connect_peer(&self, addr: ResolvedPeerAddress) -> Result<(), Error> {
         let peer_addr = addr.as_peer_address().to_owned();
-        let () =
-            self.net
-                .connect_peer(self.env.clone(), addr)
-                .map_err(|err| crate::net::Error::ConnectPeer {
-                    peer_addr,
-                    source: err,
-                })?;
+        let () = self.net.connect_peer(self.env.clone(), addr).map_err(
+            |source| crate::net::Error::ConnectPeer { peer_addr, source },
+        )?;
         Ok(())
     }
 
+    pub fn disconnect_peer(&self, addr: SocketAddr) -> bool {
+        self.net.disconnect_peer(addr)
+    }
+
     pub fn forget_peer(&self, addr: &PeerAddress) -> Result<bool, Error> {
-        let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
-        let res = self.net.forget_peer(&mut rwtxn, addr)?;
-        rwtxn.commit().map_err(RwTxnError::from)?;
-        Ok(res)
+        Ok(self.net.forget_peer(&self.env, addr)?)
     }
 
     pub fn get_active_peers(&self) -> Vec<Peer> {

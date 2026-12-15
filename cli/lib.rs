@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, time::Duration};
+use std::{marker::PhantomData, net::SocketAddr, time::Duration};
 
 use clap::{Parser, Subcommand};
 use http::HeaderMap;
@@ -76,6 +76,9 @@ pub enum Command {
         #[arg(long)]
         mainchain_fee_sats: u64,
     },
+    /// Disconnect an active peer connection without modifying `known_peers`
+    /// or `verified_reachable_peers`.
+    DisconnectPeer { addr: SocketAddr },
     /// Format a deposit address
     FormatDepositAddress { address: Address },
     /// Delete peer from known_peers DB.
@@ -110,6 +113,8 @@ pub enum Command {
         #[arg(required = true)]
         addresses: Vec<Address>,
     },
+    /// Get the synced mainchain tip block hash, if mainchain sync has completed
+    GetSyncedMainchainTip,
     /// Get transaction by txid
     GetTransaction { txid: Txid },
     /// Get utxos for addresses
@@ -255,6 +260,10 @@ where
                 .await?;
             format!("{txid}")
         }
+        Command::DisconnectPeer { addr } => {
+            let disconnected = rpc_client.disconnect_peer(addr).await?;
+            format!("{disconnected}")
+        }
         Command::FormatDepositAddress { address } => {
             rpc_client.format_deposit_address(address).await?
         }
@@ -262,6 +271,7 @@ where
             rpc_client.forget_peer(addr).await?;
             String::default()
         }
+        Command::GenerateMnemonic => rpc_client.generate_mnemonic().await?,
         Command::GetBestMainchainBlockHash => {
             let block_hash = rpc_client.get_best_mainchain_block_hash().await?;
             serde_json::to_string_pretty(&block_hash)?
@@ -298,7 +308,6 @@ where
                 rpc_client.get_bmm_inclusions(block_hash).await?;
             serde_json::to_string_pretty(&bmm_inclusions)?
         }
-        Command::GenerateMnemonic => rpc_client.generate_mnemonic().await?,
         Command::GetNewAddress => {
             let address = rpc_client.get_new_address().await?;
             format!("{address}")
@@ -307,6 +316,10 @@ where
             let addresses = addresses.into_iter().collect();
             let stxos = rpc_client.get_stxos(addresses).await?;
             serde_json::to_string_pretty(&stxos)?
+        }
+        Command::GetSyncedMainchainTip => {
+            let block_hash = rpc_client.get_synced_mainchain_tip().await?;
+            serde_json::to_string_pretty(&block_hash)?
         }
         Command::GetTransaction { txid } => {
             let tx_info = rpc_client.get_transaction(txid).await?;

@@ -117,8 +117,9 @@ fn an_invalid_best_side_tip_does_not_stop_the_net_task() -> anyhow::Result<()> {
         node.archive.put_body(&mut rwtxn, block_hash, &body)?;
         rwtxn.commit()?;
         let ctxt = NetTaskContext {
-            env: node.env.clone(),
             archive: node.archive.clone(),
+            batch_verification_ctxt: node.batch_verification_ctxt,
+            env: node.env.clone(),
             mempool: node.mempool.clone(),
             net: node.net.clone(),
             state: node.state.clone(),
@@ -148,5 +149,7 @@ fn invalid_peer_block_is_not_fatal() {
 // local infrastructure errors stay fatal
 #[test]
 fn infrastructure_error_is_fatal() {
-    assert!(Error::PeerInfoRxClosed.is_fatal());
+    assert!(
+        Error::from(crate::net::error::FatalError::PeerInfoRxClosed).is_fatal()
+    );
 }

@@ -22,16 +22,16 @@ pub mod open_api {
 }
 
 pub mod node {
-    use std::collections::HashSet;
+    use std::{collections::HashSet, net::SocketAddr};
 
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
     use serde::{Deserialize, Serialize};
     use thunder_types::{
         Address, Authorization, Authorized, Block, BlockHash, Body, Header,
-        InPoint, M6id, MerkleRoot, OutPoint, Output, OutputContent,
-        PointedOutput, SpentOutput, Transaction, Txid, WithdrawalBundle,
-        WithdrawalBundleStatus,
+        InPoint, M6id, MerkleRoot, NonZeroBitcoinBlockHash, OutPoint, Output,
+        OutputContent, PointedOutput, SpentOutput, Transaction, Txid,
+        WithdrawalBundle, WithdrawalBundleStatus,
         net::{Peer, PeerAddress, PeerConnectionStatus},
         state::WithdrawalBundleInfo,
     };
@@ -46,6 +46,18 @@ pub mod node {
         /// Connect to a peer
         #[method(name = "connect_peer")]
         async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()>;
+
+        /// Disconnect an active peer connection without modifying `known_peers`
+        /// or `verified_reachable_peers`. Returns `true` if a connection was
+        /// terminated.
+        #[method(name = "disconnect_peer")]
+        async fn disconnect_peer(
+            &self,
+            #[open_api_method_arg(schema(
+                PartialSchema = "schema::SocketAddr"
+            ))]
+            addr: SocketAddr,
+        ) -> RpcResult<bool>;
 
         /// Delete peer from known_peers DB.
         /// Connections to the peer are not terminated.
@@ -343,6 +355,16 @@ pub mod node {
             &self,
             addresses: HashSet<Address>,
         ) -> RpcResult<Vec<PointedOutput<SpentOutput>>>;
+
+        /// Get the synced mainchain tip block hash, if mainchain sync has
+        /// completed
+        #[open_api_method(output_schema(
+            PartialSchema = "schema::Optional<schema::BitcoinBlockHash>"
+        ))]
+        #[method(name = "get_synced_mainchain_tip")]
+        async fn get_synced_mainchain_tip(
+            &self,
+        ) -> RpcResult<Option<NonZeroBitcoinBlockHash>>;
 
         /// Get transaction by txid
         #[method(name = "get_transaction")]
