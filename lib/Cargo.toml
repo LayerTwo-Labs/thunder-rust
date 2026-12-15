@@ -31,6 +31,7 @@ governor = { workspace = true, features = ["quanta", "std"] }
 hashlink = { workspace = true, features = ["serde_impl"] }
 heed = { workspace = true }
 hickory-resolver = { workspace = true, features = ["system-config", "tokio"] }
+indexmap = { workspace = true, features = ["std"] }
 jsonrpsee = { workspace = true }
 nonempty = { workspace = true, features = ["serialize"] }
 parking_lot = { workspace = true }
@@ -47,6 +48,8 @@ serde_json = { workspace = true }
 serde_with = { workspace = true }
 smallvec = { workspace = true, features = ["const_generics"] }
 sneed = { workspace = true, features = ["observe"] }
+socket2 = { workspace = true }
+strum = { workspace = true, features = ["derive"] }
 thiserror = { workspace = true }
 thunder_types = { path = "../types", features = ["heed"] }
 tiny-bip39 = { workspace = true }

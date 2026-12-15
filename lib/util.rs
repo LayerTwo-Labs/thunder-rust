@@ -116,6 +116,39 @@ pub mod join_set {
     }
 }
 
+pub mod ro_lock {
+    //! Read-only shared handles to a [`parking_lot::RwLock`].
+
+    use std::sync::{Arc, Weak};
+
+    use parking_lot::{RwLock, RwLockReadGuard};
+
+    /// Read-only shared reference to a [`RwLock`].
+    #[repr(transparent)]
+    pub struct RoLock<T>(Arc<RwLock<T>>);
+
+    impl<T> RoLock<T> {
+        pub fn read(&self) -> RwLockReadGuard<'_, T> {
+            self.0.read()
+        }
+    }
+
+    /// Weak read-only reference to a [`RwLock`].
+    #[repr(transparent)]
+    pub struct WeakRoLock<T>(Weak<RwLock<T>>);
+
+    impl<T> WeakRoLock<T> {
+        pub fn new(lock: &Arc<RwLock<T>>) -> Self {
+            Self(Arc::downgrade(lock))
+        }
+
+        pub fn upgrade(&self) -> Option<RoLock<T>> {
+            self.0.upgrade().map(RoLock)
+        }
+    }
+}
+pub use ro_lock::{RoLock, WeakRoLock};
+
 /// Watchable types
 pub mod watchable {
     use futures::Stream;
@@ -155,5 +188,37 @@ impl std::fmt::Display for ErrorChain<'_> {
             source = cause.source();
         }
         Ok(())
+    }
+}
+
+/// Transparent wrapper around a boxed error that allows it to be split into
+/// boxed errors.
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+#[repr(transparent)]
+pub struct SplitBoxed<T>(#[from] pub Box<T>);
+
+impl<T> error_fatality::Fatality for SplitBoxed<T>
+where
+    T: error_fatality::Fatality,
+{
+    fn is_fatal(&self) -> bool {
+        self.0.is_fatal()
+    }
+}
+
+impl<T> error_fatality::Split for SplitBoxed<T>
+where
+    T: error_fatality::Split,
+{
+    type Fatal = Box<T::Fatal>;
+
+    type Jfyi = Box<T::Jfyi>;
+
+    fn split(self) -> Result<Self::Jfyi, Self::Fatal> {
+        match (*self.0).split() {
+            Ok(jfyi) => Ok(Box::new(jfyi)),
+            Err(fatal) => Err(Box::new(fatal)),
+        }
     }
 }

@@ -6552,7 +6552,7 @@ dependencies = [
 
 [[package]]
 name = "thunder"
-version = "0.19.4"
+version = "0.19.5-alpha"
 dependencies = [
  "anyhow",
  "async-lock",
@@ -6573,6 +6573,7 @@ dependencies = [
  "hashlink 0.12.1",
  "heed",
  "hickory-resolver",
+ "indexmap 2.14.0",
  "jsonrpsee",
  "nonempty",
  "parking_lot 0.12.5",
@@ -6591,6 +6592,8 @@ dependencies = [
  "serde_with",
  "smallvec",
  "sneed",
+ "socket2",
+ "strum",
  "temp-dir",
  "thiserror 2.0.19",
  "thunder_types",
@@ -6608,7 +6611,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_app"
-version = "0.19.4"
+version = "0.19.5-alpha"
 dependencies = [
  "anyhow",
  "bincode",
@@ -6651,7 +6654,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_app_cli"
-version = "0.19.4"
+version = "0.19.5-alpha"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -6673,7 +6676,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_app_rpc_api"
-version = "0.19.4"
+version = "0.19.5-alpha"
 dependencies = [
  "anyhow",
  "bitcoin",
@@ -6689,7 +6692,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_integration_tests"
-version = "0.19.4"
+version = "0.19.5-alpha"
 dependencies = [
  "anyhow",
  "bip300301_enforcer_integration_tests",
@@ -6717,7 +6720,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_types"
-version = "0.19.4"
+version = "0.19.5-alpha"
 dependencies = [
  "anyhow",
  "bitcoin",

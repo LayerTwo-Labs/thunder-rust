@@ -87,7 +87,7 @@ pub mod net_task {
     use thiserror::Error;
     use transitive::Transitive;
 
-    use crate::{archive, mempool, net, state, types::proto};
+    use crate::{archive, mempool, net, state, types::proto, util::SplitBoxed};
 
     #[allow(clippy::duplicated_attributes)]
     #[derive(Debug, Error, Fatality, Split, Transitive)]
@@ -118,8 +118,8 @@ pub mod net_task {
         #[fatal(true)]
         MemPool(#[from] mempool::Error),
         #[error("Net error")]
-        #[fatal(true)]
-        Net(#[from] Box<net::Error>),
+        #[fatal(forward)]
+        Net(#[source] SplitBoxed<net::Error>),
         #[error("peer info stream closed")]
         #[fatal(true)]
         PeerInfoRxClosed,
@@ -132,6 +132,13 @@ pub mod net_task {
         #[error("Send reorg result error (oneshot)")]
         #[fatal(true)]
         SendReorgResultOneshot,
+        #[error("Startup dial task error ({peer_addr})")]
+        #[fatal(true)]
+        StartupDialTask {
+            peer_addr: crate::types::net::PeerAddress,
+            #[source]
+            source: tokio::task::JoinError,
+        },
         #[error("state error")]
         #[fatal(false)]
         State(#[from] state::Error),
@@ -139,7 +146,13 @@ pub mod net_task {
 
     impl From<net::Error> for Error {
         fn from(err: net::Error) -> Self {
-            Self::Net(Box::new(err))
+            Self::Net(SplitBoxed(Box::new(err)))
+        }
+    }
+
+    impl From<<net::Error as Split>::Fatal> for Error {
+        fn from(err: <net::Error as Split>::Fatal) -> Self {
+            Self::from(net::Error::from(err))
         }
     }
 }

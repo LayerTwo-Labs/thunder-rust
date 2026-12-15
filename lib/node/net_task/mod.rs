@@ -18,14 +18,17 @@ use futures::{
 };
 use rand::{RngExt as _, SeedableRng, rngs::ChaCha20Rng};
 use sneed::{EnvError, RwTxnError};
-use tokio::task::JoinHandle;
-use tokio_stream::StreamNotifyClose;
+use tokio::{
+    task::JoinHandle,
+    time::{MissedTickBehavior, interval},
+};
+use tokio_stream::{StreamNotifyClose, wrappers::IntervalStream};
 
 use crate::{
     archive::{self, Archive},
     mempool::{self, MemPool},
     net::{
-        self, Net, PeerConnectionInfo, PeerInfoRx,
+        self, DialKnownPeersHandle, Net, PeerConnectionInfo, PeerInfoRx,
         error::peer::Recoverable as _,
     },
     node::{
@@ -54,7 +57,7 @@ struct ReconnectBackoff {
     /// Reconnects in a row that did not stay up for [`Self::STABLE`]
     failures: u32,
     /// When the last reconnect was scheduled to happen
-    last_dial: Option<Instant>,
+    last_scheduled_dial_at: Option<Instant>,
 }
 
 impl ReconnectBackoff {
@@ -70,9 +73,13 @@ impl ReconnectBackoff {
     where
         R: rand::CryptoRng,
     {
-        if self.last_dial.is_none_or(|last_dial| {
-            now.saturating_duration_since(last_dial) >= Self::STABLE
-        }) {
+        if self
+            .last_scheduled_dial_at
+            .is_none_or(|last_scheduled_dial_at| {
+                now.saturating_duration_since(last_scheduled_dial_at)
+                    >= Self::STABLE
+            })
+        {
             self.failures = 0;
         }
         let factor = 1u32.checked_shl(self.failures).unwrap_or(u32::MAX);
@@ -80,7 +87,7 @@ impl ReconnectBackoff {
         let jitter = rng.random_range(0f64..=0.25);
         let delay = delay.mul_f64(1.0 + jitter);
         self.failures = self.failures.saturating_add(1);
-        self.last_dial = Some(now + delay);
+        self.last_scheduled_dial_at = Some(now + delay);
         delay
     }
 }
@@ -125,10 +132,22 @@ enum MailboxItem {
     PeerInfo(Option<(SocketAddr, Option<PeerConnectionInfo>)>),
     // Signal to reconnect to a peer
     ReconnectPeer(ResolvedPeerAddress),
+    /// Periodically refill outbound peer slots from verified and untried pools
+    RefillOutboundPeers,
+    /// A startup dial to a known peer finished
+    StartupDialFinished {
+        peer_addr: PeerAddress,
+        remaining: usize,
+        res: Result<
+            Result<(), net::error::DialKnownPeer>,
+            tokio::task::JoinError,
+        >,
+    },
 }
 
 struct NetTask {
     ctxt: NetTaskContext,
+    dial_known_peers_handle: DialKnownPeersHandle,
     mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
     /// Receive a tip that is ready to reorg to, with the address of the peer
     /// connection that caused the request, if it originated from a peer.
@@ -323,15 +342,50 @@ impl NetTask {
         Ok(())
     }
 
+    pub(in crate::node::net_task) fn refill_outbound_peers<R>(
+        ctxt: &NetTaskContext,
+        pending_reconnects: &HashSet<SocketAddr>,
+        reserved_outbound_slots: usize,
+        rng: &mut R,
+    ) -> Result<(), <net::Error as Split>::Fatal>
+    where
+        R: rand::CryptoRng,
+    {
+        match ctxt
+            .net
+            .fill_outbound_slots(
+                &ctxt.env,
+                pending_reconnects,
+                reserved_outbound_slots,
+                Instant::now(),
+                rng,
+            )
+            .into_nested()?
+        {
+            Ok(_dialed) => {}
+            Err(non_fatal_err) => {
+                let non_fatal_err: <net::Error as Split>::Jfyi = non_fatal_err;
+                tracing::debug!(
+                    "non-fatal error filling outbound slots: {:#}",
+                    ErrorChain::new(&non_fatal_err),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn handle_peer_connection_error(
         ctxt: &NetTaskContext,
         reconnect_peer_spawner: &join_set::Spawner<ResolvedPeerAddress>,
         reconnect_backoff: &mut HashMap<PeerAddress, ReconnectBackoff>,
+        pending_reconnects: &mut HashSet<SocketAddr>,
+        reserved_outbound_slots: usize,
         rng: &mut ChaCha20Rng,
         addr: SocketAddr,
         err: net::PeerConnectionError,
         resolved_peer_addr: ResolvedPeerAddress,
-    ) {
+    ) -> Result<(), Error> {
         const RECONNECT_DELAY: Duration = Duration::from_secs(10);
         let err_msg = format!("{:#}", ErrorChain::new(&err));
         tracing::error!(
@@ -343,29 +397,34 @@ impl NetTask {
             ctxt.net
                 .try_with_active_peer_connection(addr, |conn_handle| {
                     (
-                        conn_handle.received_msg_successfully(),
+                        conn_handle.eligible_for_reconnect(),
                         conn_handle.is_outbound(),
+                        conn_handle.is_peer_exchange(),
                     )
                 });
         let () = ctxt.net.remove_active_peer(addr);
-        let Some((received_msg_successfully, outbound)) = conn_info else {
-            return;
+        let Some((eligible_for_reconnect, outbound, is_peer_exchange)) =
+            conn_info
+        else {
+            return Ok(());
         };
-        // Leave reconnecting to the side that dialed.
-        // The address of an inbound peer is its source
-        // address; dialing it back collides with the
-        // peer's own reconnect, and would save the
-        // address to known peers.
+        // Leave reconnecting to the dialer. An inbound peer's source
+        // address may be a NAT mapping rather than a listening endpoint.
         if !outbound {
             tracing::debug!(
                 %addr,
                 "inbound peer disconnected, not reconnecting"
             );
-            return;
+            return Ok(());
         }
-        // Attempt to reconnect if a valid message was
-        // received successfully
-        if received_msg_successfully && err.may_reconnect() {
+        let may_reconnect = err.may_reconnect();
+        if is_peer_exchange && !may_reconnect {
+            let () = ctxt.net.forget_discovered_peer(&ctxt.env, addr)?;
+        }
+        if eligible_for_reconnect && may_reconnect {
+            if is_peer_exchange {
+                let _: bool = pending_reconnects.insert(addr);
+            }
             let delay = reconnect_backoff
                 .entry(resolved_peer_addr.as_peer_address().to_owned())
                 .or_default()
@@ -375,18 +434,26 @@ impl NetTask {
                 ?delay,
                 "reconnecting to peer after delay"
             );
-            reconnect_peer_spawner.spawn(async move {
+            let _abort_handle = reconnect_peer_spawner.spawn(async move {
                 tokio::time::sleep(delay).await;
                 resolved_peer_addr
             });
         } else if let (_, Some(resolved_peer_addr)) =
             resolved_peer_addr.pop_first_ip_addr()
         {
-            reconnect_peer_spawner.spawn(async move {
+            let _abort_handle = reconnect_peer_spawner.spawn(async move {
                 tokio::time::sleep(RECONNECT_DELAY).await;
                 resolved_peer_addr
             });
+        } else if reserved_outbound_slots == 0 {
+            let () = Self::refill_outbound_peers(
+                ctxt,
+                pending_reconnects,
+                reserved_outbound_slots,
+                rng,
+            )?;
         }
+        Ok(())
     }
 
     fn handle_new_transaction(
@@ -423,29 +490,40 @@ impl NetTask {
     fn handle_reconnect_peer(
         ctxt: &NetTaskContext,
         resolved_peer_address: ResolvedPeerAddress,
-    ) {
+        reserved_outbound_slots: usize,
+    ) -> Result<(), <net::Error as Split>::Fatal> {
         let peer_address = resolved_peer_address.as_peer_address().to_owned();
         match ctxt
             .net
-            .connect_peer(ctxt.env.clone(), resolved_peer_address)
+            .reconnect_peer(
+                ctxt.env.clone(),
+                resolved_peer_address,
+                reserved_outbound_slots,
+            )
+            .into_nested()?
         {
-            Ok(()) => (),
-            Err(err) => {
+            Ok(_dialed) => {}
+            Err(non_fatal_err) => {
+                let non_fatal_err: <net::Error as Split>::Jfyi = non_fatal_err;
                 tracing::error!(
                     %peer_address,
                     "Failed to connect to peer: {:#}",
-                    ErrorChain::new(&err)
-                )
+                    ErrorChain::new(&non_fatal_err),
+                );
             }
         }
+        Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_peer_connection_info(
         ctxt: &NetTaskContext,
         descendant_tips: &mut DescendantTips,
         new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
         reconnect_peer_spawner: &join_set::Spawner<ResolvedPeerAddress>,
         reconnect_backoff: &mut HashMap<PeerAddress, ReconnectBackoff>,
+        pending_reconnects: &mut HashSet<SocketAddr>,
+        reserved_outbound_slots: usize,
         rng: &mut ChaCha20Rng,
         peer: (SocketAddr, PeerConnectionInfo),
     ) -> Result<(), Error> {
@@ -459,11 +537,17 @@ impl NetTask {
                 ctxt,
                 reconnect_peer_spawner,
                 reconnect_backoff,
+                pending_reconnects,
+                reserved_outbound_slots,
                 rng,
                 addr,
                 err,
                 resolved_peer_addr,
-            ),
+            )?,
+            PeerConnectionInfo::FirstHeartbeat => {
+                let () =
+                    ctxt.net.handle_first_heartbeat(&ctxt.env, addr, rng)?;
+            }
             PeerConnectionInfo::NewTipReady(new_tip) => {
                 tracing::debug!(
                     ?new_tip,
@@ -479,6 +563,22 @@ impl NetTask {
             PeerConnectionInfo::NewTransaction(new_tx) => {
                 let () = Self::handle_new_transaction(ctxt, addr, new_tx)?;
             }
+            PeerConnectionInfo::PeerAnnounced(announced_addr) => {
+                let inserted = ctxt.net.add_untried_peers(
+                    addr,
+                    HashSet::from([announced_addr]),
+                    Instant::now(),
+                    rng,
+                );
+                if inserted > 0 {
+                    let () = Self::refill_outbound_peers(
+                        ctxt,
+                        pending_reconnects,
+                        reserved_outbound_slots,
+                        rng,
+                    )?;
+                }
+            }
             PeerConnectionInfo::Response(boxed) => {
                 let (resp, req) = *boxed;
                 tracing::trace!(
@@ -490,9 +590,12 @@ impl NetTask {
                     ctxt,
                     descendant_tips,
                     new_tip_ready_tx,
+                    pending_reconnects,
+                    reserved_outbound_slots,
                     addr,
                     resp,
                     req,
+                    rng,
                 )?;
             }
         }
@@ -500,10 +603,40 @@ impl NetTask {
     }
 
     async fn run(mut self) -> Result<(), Error> {
+        const PEER_EXCHANGE_REFILL_INTERVAL: Duration = Duration::from_secs(10);
         tracing::debug!("starting net task");
+        let mut pending_reconnects = HashSet::new();
+        // Reserve outbound capacity for known-peer startup dials in progress.
+        let mut reserved_outbound_slots =
+            self.dial_known_peers_handle.num_pending_dials();
+        if reserved_outbound_slots == 0 {
+            let () = tokio::task::block_in_place(|| {
+                Self::refill_outbound_peers(
+                    &self.ctxt,
+                    &pending_reconnects,
+                    reserved_outbound_slots,
+                    &mut self.rng,
+                )
+            })?;
+        }
         let accept_connections = Self::accept_connections(
             self.ctxt.env.clone(),
             self.ctxt.net.clone(),
+        );
+        let dial_known_peers_stream = stream::unfold(
+            self.dial_known_peers_handle,
+            |mut handle| async move {
+                let (peer_addr, res) = handle.join_next().await?;
+                let remaining = handle.num_pending_dials();
+                Some((
+                    MailboxItem::StartupDialFinished {
+                        peer_addr,
+                        remaining,
+                        res,
+                    },
+                    handle,
+                ))
+            },
         );
         let mainchain_task_event_stream = self
             .mainchain_task_event_rx
@@ -517,12 +650,21 @@ impl NetTask {
         let (reconnect_peer_spawner, reconnect_peer_rx) = join_set::new();
         let reconnect_peer_stream = reconnect_peer_rx
             .map(|addr| MailboxItem::ReconnectPeer(addr.unwrap()));
+        let refill_stream = {
+            let mut ticker = interval(PEER_EXCHANGE_REFILL_INTERVAL);
+            ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            IntervalStream::new(ticker)
+                .skip(1)
+                .map(|_| MailboxItem::RefillOutboundPeers)
+        };
         let mut mailbox_stream = stream::select_all([
             accept_connections.boxed(),
+            dial_known_peers_stream.boxed(),
             mainchain_task_event_stream.boxed(),
             new_tip_ready_stream.boxed(),
             peer_info_stream.boxed(),
             reconnect_peer_stream.boxed(),
+            refill_stream.boxed(),
         ]);
         let mut descendant_tips = DescendantTips::new();
         // Backoff state for peers that this node dialed
@@ -578,16 +720,64 @@ impl NetTask {
                             &self.new_tip_ready_tx,
                             &reconnect_peer_spawner,
                             &mut reconnect_backoff,
+                            &mut pending_reconnects,
+                            reserved_outbound_slots,
                             &mut self.rng,
                             (addr, peer_info),
                         )
                     })?;
                 }
                 MailboxItem::ReconnectPeer(resolved_peer_address) => {
-                    Self::handle_reconnect_peer(
-                        &self.ctxt,
-                        resolved_peer_address,
-                    );
+                    if let ResolvedPeerAddress::Static(addr) =
+                        &resolved_peer_address
+                    {
+                        let _: bool = pending_reconnects.remove(addr);
+                    }
+                    let () = tokio::task::block_in_place(|| {
+                        Self::handle_reconnect_peer(
+                            &self.ctxt,
+                            resolved_peer_address,
+                            reserved_outbound_slots,
+                        )
+                    })?;
+                }
+                MailboxItem::RefillOutboundPeers => {
+                    if reserved_outbound_slots == 0 {
+                        let () = tokio::task::block_in_place(|| {
+                            Self::refill_outbound_peers(
+                                &self.ctxt,
+                                &pending_reconnects,
+                                reserved_outbound_slots,
+                                &mut self.rng,
+                            )
+                        })?;
+                    }
+                }
+                MailboxItem::StartupDialFinished {
+                    peer_addr,
+                    remaining,
+                    res,
+                } => {
+                    match res {
+                        Ok(Ok(())) | Ok(Err(_)) => {}
+                        Err(source) => {
+                            return Err(Error::StartupDialTask {
+                                peer_addr,
+                                source,
+                            });
+                        }
+                    }
+                    reserved_outbound_slots = remaining;
+                    if reserved_outbound_slots == 0 {
+                        let () = tokio::task::block_in_place(|| {
+                            Self::refill_outbound_peers(
+                                &self.ctxt,
+                                &pending_reconnects,
+                                reserved_outbound_slots,
+                                &mut self.rng,
+                            )
+                        })?;
+                    }
                 }
             }
         }
@@ -615,6 +805,7 @@ impl NetTaskHandle {
         runtime: &tokio::runtime::Runtime,
         env: sneed::Env<heed::WithoutTls>,
         archive: Archive,
+        dial_known_peers_handle: DialKnownPeersHandle,
         mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
         mempool: MemPool,
         net: Net,
@@ -636,6 +827,7 @@ impl NetTaskHandle {
         let (new_tip_ready_tx, new_tip_ready_rx) = mpsc::unbounded();
         let task = NetTask {
             ctxt,
+            dial_known_peers_handle,
             mainchain_task_event_rx,
             new_tip_ready_tx: new_tip_ready_tx.clone(),
             new_tip_ready_rx,

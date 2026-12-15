@@ -78,7 +78,7 @@ pub enum Command {
     },
     /// Format a deposit address
     FormatDepositAddress { address: Address },
-    /// Delete peer from known_peers DB.
+    /// Remove a peer from the known and discovered peer lists.
     /// Connections to the peer are not terminated.
     ForgetPeer { addr: PeerAddress },
     /// Generate a mnemonic seed phrase

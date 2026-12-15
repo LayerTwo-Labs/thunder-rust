@@ -1,6 +1,6 @@
 //! Handle peer responses
 
-use std::{collections::HashSet, net::SocketAddr};
+use std::{collections::HashSet, net::SocketAddr, time::Instant};
 
 use fallible_iterator::{FallibleIterator, IteratorExt};
 use futures::channel::mpsc::UnboundedSender;
@@ -10,10 +10,29 @@ use crate::{
     net::{PeerConnectionMessage, PeerRequest, PeerResponse, peer_message},
     node::{
         error::net_task::Error,
-        net_task::{DescendantTips, NetTaskContext, NewTipReadyMessage},
+        net_task::{
+            DescendantTips, NetTask, NetTaskContext, NewTipReadyMessage,
+        },
     },
     types::{Block, BmmResult, Header, Tip},
 };
+
+fn disconnect_invalid_responder(
+    ctxt: &NetTaskContext,
+    addr: SocketAddr,
+) -> Result<(), Error> {
+    let is_peer_exchange = ctxt
+        .net
+        .try_with_active_peer_connection(addr, |handle| {
+            handle.is_peer_exchange()
+        })
+        .unwrap_or(false);
+    let () = ctxt.net.remove_active_peer(addr);
+    if is_peer_exchange {
+        let () = ctxt.net.forget_discovered_peer(&ctxt.env, addr)?;
+    }
+    Ok(())
+}
 
 fn notify_descendant_tip_sources(
     ctxt: &NetTaskContext,
@@ -195,8 +214,7 @@ fn handle_block_response(
             ?resp,
             "Invalid response from peer; unexpected block hash"
         );
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     }
     {
         let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
@@ -276,14 +294,12 @@ fn handle_headers_response(
     // check that the end header is as requested
     let Some(end_header) = headers.last() else {
         tracing::warn!(%addr, ?req, "Invalid response from peer; missing end header");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     };
     let end_header_hash = end_header.hash();
     if end_header_hash != end {
         tracing::warn!(%addr, ?req, ?end_header,"Invalid response from peer; unexpected end header");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     }
     // Must be at least one header due to previous check
     let start_hash = headers.first().unwrap().prev_side_hash;
@@ -292,8 +308,7 @@ fn handle_headers_response(
         && !req.start.contains(&start_hash)
     {
         tracing::warn!(%addr, ?req, %start_hash, "Invalid response from peer; invalid start hash");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, addr);
     }
     // check that the end header height is as expected
     {
@@ -309,8 +324,7 @@ fn handle_headers_response(
         };
         if end_height != height {
             tracing::warn!(%addr, ?req, ?start_hash, "Invalid response from peer; invalid end height");
-            let () = ctxt.net.remove_active_peer(addr);
-            return Ok(());
+            return disconnect_invalid_responder(ctxt, addr);
         }
     }
     // check that headers are sequential based on prev_side_hash,
@@ -321,13 +335,11 @@ fn handle_headers_response(
         for header in &headers {
             if header.prev_side_hash != prev_side_hash {
                 tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; non-sequential headers");
-                let () = ctxt.net.remove_active_peer(addr);
-                return Ok(());
+                return disconnect_invalid_responder(ctxt, addr);
             }
             if ctxt.archive.invalidated_block(&rotxn, &header.hash())? {
                 tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; invalidated block header");
-                let () = ctxt.net.remove_active_peer(addr);
-                return Ok(());
+                return disconnect_invalid_responder(ctxt, addr);
             }
             prev_side_hash = Some(header.hash());
         }
@@ -339,14 +351,21 @@ fn handle_headers_response(
     Ok(())
 }
 
-pub(in crate::node::net_task) fn handle(
+#[allow(clippy::too_many_arguments)]
+pub(in crate::node::net_task) fn handle<R>(
     ctxt: &NetTaskContext,
     descendant_tips: &mut DescendantTips,
     new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
+    pending_reconnects: &HashSet<SocketAddr>,
+    reserved_outbound_slots: usize,
     addr: SocketAddr,
     resp: PeerResponse,
     req: PeerRequest,
-) -> Result<(), Error> {
+    rng: &mut R,
+) -> Result<(), Error>
+where
+    R: rand::CryptoRng,
+{
     tracing::debug!(?req, ?resp, "starting response handler");
     match (req, resp) {
         (
@@ -397,6 +416,23 @@ pub(in crate::node::net_task) fn handle(
             }),
             PeerResponse::NoHeader { block_hash },
         ) if end == block_hash => Ok(()),
+        (PeerRequest::GetPeers(_), PeerResponse::Peers(peers)) => {
+            let inserted = ctxt.net.add_untried_peers(
+                addr,
+                peers.into_iter().collect(),
+                Instant::now(),
+                rng,
+            );
+            if inserted > 0 {
+                let () = NetTask::refill_outbound_peers(
+                    ctxt,
+                    pending_reconnects,
+                    reserved_outbound_slots,
+                    rng,
+                )?;
+            }
+            Ok(())
+        }
         (
             PeerRequest::PushTransaction(
                 peer_message::PushTransactionRequest { transaction: _ },
@@ -410,15 +446,17 @@ pub(in crate::node::net_task) fn handle(
             PeerResponse::TransactionRejected(_),
         ) => Ok(()),
         (
-            req @ (PeerRequest::GetBlock { .. }
-            | PeerRequest::GetHeaders { .. }
-            | PeerRequest::PushTransaction { .. }),
+            req @ (PeerRequest::AnnounceListening(_)
+            | PeerRequest::AnnouncePeer(_)
+            | PeerRequest::GetBlock(_)
+            | PeerRequest::GetHeaders(_)
+            | PeerRequest::GetPeers(_)
+            | PeerRequest::PushTransaction(_)),
             resp,
         ) => {
             // Invalid response
             tracing::warn!(%addr, ?req, ?resp,"Invalid response from peer");
-            let () = ctxt.net.remove_active_peer(addr);
-            Ok(())
+            disconnect_invalid_responder(ctxt, addr)
         }
     }
 }
