@@ -47,7 +47,7 @@ pub mod node {
         #[method(name = "connect_peer")]
         async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()>;
 
-        /// Delete peer from known_peers DB.
+        /// Remove a peer from the known and discovered peer lists.
         /// Connections to the peer are not terminated.
         #[method(name = "forget_peer")]
         async fn forget_peer(&self, addr: PeerAddress) -> RpcResult<()>;

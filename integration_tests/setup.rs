@@ -102,6 +102,60 @@ pub enum CreateWithdrawalError {
 }
 
 #[derive(Debug)]
+pub struct StoppedPostSetup {
+    deposit_address: thunder::types::Address,
+    reserved_ports: ReservedPorts,
+    thunder_app: ThunderApp,
+}
+
+impl StoppedPostSetup {
+    pub async fn start(
+        self,
+        res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
+    ) -> Result<PostSetup, SetupError> {
+        let Self {
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        } = self;
+        let thunder_app_task = thunder_app
+            .spawn_command_with_args::<String, String, _, _, _>([], [], {
+                let res_tx = res_tx.clone();
+                move |err| {
+                    let _err: Result<(), _> = res_tx.unbounded_send(Err(err));
+                }
+            });
+        tracing::debug!("Started thunder");
+        sleep(Duration::from_secs(1)).await;
+        let rpc_client = jsonrpsee::http_client::HttpClient::builder()
+            .build(format!("http://127.0.0.1:{}", reserved_ports.rpc.port()))?;
+        let mut last_err = None;
+        for _ in 0..100 {
+            match rpc_client.list_peers().await {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(err.into());
+        }
+        Ok(PostSetup {
+            _thunder_app_task: thunder_app_task,
+            rpc_client,
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        })
+    }
+}
+
+#[derive(Debug)]
 pub struct PostSetup {
     // MUST occur before temp dirs and reserved ports in order to ensure that processes are dropped
     // before reserved ports are freed and temp dirs are cleared
@@ -113,9 +167,28 @@ pub struct PostSetup {
     // MUST occur after tasks in order to ensure that tasks are dropped
     // before reserved ports are freed
     pub reserved_ports: ReservedPorts,
+    thunder_app: ThunderApp,
 }
 
 impl PostSetup {
+    /// Stop the Thunder process while keeping its data directory and reserved
+    /// ports so it can be started again.
+    pub async fn stop(self) -> StoppedPostSetup {
+        let Self {
+            _thunder_app_task,
+            rpc_client: _,
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        } = self;
+        drop(_thunder_app_task);
+        sleep(Duration::from_secs(1)).await;
+        StoppedPostSetup {
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        }
+    }
     /// BMM a block
     pub async fn bmm_single(
         &self,
@@ -229,6 +302,7 @@ impl Sidechain for PostSetup {
             rpc_client,
             deposit_address,
             reserved_ports,
+            thunder_app,
         })
     }
 
