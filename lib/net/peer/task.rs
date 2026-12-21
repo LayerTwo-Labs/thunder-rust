@@ -744,26 +744,33 @@ impl ConnectionTask {
         Ok(())
     }
 
-    async fn handle_get_block(
+    fn handle_get_block(
         ctxt: &ConnectionContext,
+        forward_response_spawner: &join_set::Spawner<ForwardResponseResult>,
         response_tx: SendStream,
         block_hash: BlockHash,
-    ) -> Result<(), Error> {
-        let (header, body) = {
-            let rotxn = ctxt.env.read_txn().map_err(EnvError::from)?;
-            let header = ctxt.archive.try_get_header(&rotxn, block_hash)?;
-            let body = ctxt.archive.try_get_body(&rotxn, block_hash)?;
-            (header, body)
-        };
-        let resp = match (header, body) {
-            (Some(header), Some(body)) => {
-                ResponseMessage::Block(Box::new(Block { header, body }))
-            }
-            (_, _) => ResponseMessage::NoBlock { block_hash },
-        };
-        let () = Connection::send_response(ctxt.magic_bytes, response_tx, resp)
-            .await?;
-        Ok(())
+    ) {
+        let env = ctxt.env.clone();
+        let archive = ctxt.archive.clone();
+        forward_response_spawner.spawn_blocking(move || {
+            let (header, body) = {
+                let rotxn = env.read_txn()?;
+                let header = archive.try_get_header(&rotxn, block_hash)?;
+                let body = archive.try_get_body(&rotxn, block_hash)?;
+                (header, body)
+            };
+            let response = match (header, body) {
+                (Some(header), Some(body)) => {
+                    ResponseMessage::Block(Box::new(Block { header, body }))
+                }
+                (_, _) => ResponseMessage::NoBlock { block_hash },
+            };
+            let serialized_response = bincode::serialize(&response)?;
+            Ok(ForwardResponseItem {
+                serialized_response,
+                response_tx,
+            })
+        });
     }
 
     fn handle_get_headers(
@@ -894,7 +901,15 @@ impl ConnectionTask {
                     ancestor: _,
                     peer_state_id: _,
                 },
-            )) => Self::handle_get_block(ctxt, response_tx, block_hash).await,
+            )) => {
+                let () = Self::handle_get_block(
+                    ctxt,
+                    &mailbox_sender.forward_response_spawner,
+                    response_tx,
+                    block_hash,
+                );
+                Ok(())
+            }
             RequestMessage::Request(Request::GetHeaders(
                 message::GetHeadersRequest {
                     start,
