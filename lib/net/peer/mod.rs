@@ -584,12 +584,31 @@ pub fn connect(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, num::NonZeroUsize, time::Duration};
+    use std::{
+        collections::HashSet,
+        net::{Ipv4Addr, SocketAddr},
+        num::NonZeroUsize,
+        time::Duration,
+    };
 
-    use super::Connection;
+    use bitcoin::hashes::Hash as _;
+    use thunder_types::authorization::BatchVerificationContext;
+
+    use super::{Connection, ConnectionContext};
     use crate::{
-        net::peer::message::{GetBlockRequest, GetHeadersRequest},
-        types::BlockHash,
+        archive::Archive,
+        net::{
+            make_server_endpoint,
+            peer::message::{
+                self, GetBlockRequest, GetHeadersRequest, Request,
+                RequestMessage, RequestMessageRef,
+            },
+        },
+        state::State,
+        types::{
+            BlockHash, Body, Coinbase, Header, MerkleRoot, Network,
+            net::ResolvedPeerAddress,
+        },
     };
 
     /// A large (up to 10MB) block response must be granted substantially more
@@ -644,5 +663,116 @@ mod tests {
         let limit = NonZeroUsize::new(256).unwrap();
         let timeout = Connection::response_read_timeout(limit);
         assert_eq!(timeout, Connection::MIN_READ_RESPONSE_TIMEOUT);
+    }
+
+    /// A peer that reads a block response slowly must still get heartbeats,
+    /// or it drops the connection with `HeartbeatTimeout`.
+    #[test]
+    fn heartbeats_continue_while_peer_does_not_read_block() -> anyhow::Result<()>
+    {
+        // Larger than the QUIC stream receive window, so that the response
+        // write stops until the peer reads
+        const BLOCK_MEMO_LEN: usize = 4 * 1024 * 1024;
+        const HEARTBEATS: usize = 3;
+
+        let runtime = tokio::runtime::Runtime::new()?;
+        runtime.block_on(async {
+            let temp_dir = temp_dir::TempDir::new()?;
+            let mut opts = heed::EnvOpenOptions::new().read_txn_without_tls();
+            opts.map_size(256 * 1024 * 1024)
+                .max_dbs(Archive::NUM_DBS + State::NUM_DBS);
+            let env = unsafe { sneed::Env::open(&opts, temp_dir.path()) }?;
+            let archive = Archive::new(&env)?;
+            let state = State::new(&env)?;
+            let header = Header {
+                merkle_root: MerkleRoot::from([0; 32]),
+                prev_side_hash: None,
+                prev_main_hash: bitcoin::BlockHash::all_zeros(),
+                roots: Vec::new(),
+            };
+            let block_hash = header.hash();
+            let body = Body {
+                coinbase: Coinbase {
+                    memo: vec![0; BLOCK_MEMO_LEN],
+                    outputs: Default::default(),
+                },
+                transactions: Vec::new(),
+                authorizations: Vec::new(),
+            };
+            {
+                let mut rwtxn = env.write_txn()?;
+                archive.put_header(&mut rwtxn, &header)?;
+                archive.put_body(&mut rwtxn, block_hash, &body)?;
+                rwtxn.commit()?;
+            }
+
+            let localhost: SocketAddr = (Ipv4Addr::LOCALHOST, 0).into();
+            let (node_endpoint, _) =
+                make_server_endpoint(localhost, HashSet::new())?;
+            let (peer_endpoint, _) =
+                make_server_endpoint(localhost, HashSet::new())?;
+            let connecting = peer_endpoint
+                .connect(node_endpoint.local_addr()?, "localhost")?;
+            let incoming = node_endpoint
+                .accept()
+                .await
+                .ok_or_else(|| anyhow::anyhow!("node endpoint closed"))?;
+            let (peer_connection, node_connection) =
+                tokio::try_join!(connecting, incoming)?;
+
+            let magic_bytes = message::magic_bytes(Network::Regtest);
+            let ctxt = ConnectionContext {
+                env,
+                archive,
+                batch_verification_ctxt: BatchVerificationContext::new(
+                    &mut rand::rng(),
+                ),
+                magic_bytes,
+                resolved_address: ResolvedPeerAddress::Static(
+                    peer_endpoint.local_addr()?,
+                ),
+                state,
+            };
+            let (_connection_handle, _info_rx) = super::handle(
+                ctxt,
+                Connection::new(node_connection, magic_bytes),
+            );
+
+            let request = Request::from(GetBlockRequest {
+                block_hash,
+                descendant_tip: None,
+                ancestor: None,
+                peer_state_id: None,
+            });
+            let mut request_bytes = magic_bytes.to_vec();
+            bincode::serialize_into(
+                &mut request_bytes,
+                &RequestMessageRef::from(&request),
+            )?;
+            let (mut request_send, _unread_response_recv) =
+                peer_connection.open_bi().await?;
+            request_send.write_all(&request_bytes).await?;
+            request_send.finish()?;
+
+            for _ in 0..HEARTBEATS {
+                let (_send, mut recv) = tokio::time::timeout(
+                    Connection::HEARTBEAT_TIMEOUT_INTERVAL,
+                    peer_connection.accept_bi(),
+                )
+                .await??;
+                let msg_bytes =
+                    recv.read_to_end(Connection::READ_REQUEST_LIMIT).await?;
+                anyhow::ensure!(msg_bytes.starts_with(&magic_bytes));
+                let msg: RequestMessage =
+                    bincode::deserialize(&msg_bytes[magic_bytes.len()..])?;
+                match msg {
+                    RequestMessage::Heartbeat(_) => (),
+                    RequestMessage::Request(request) => {
+                        anyhow::bail!("expected a heartbeat, got {request:?}")
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 }
