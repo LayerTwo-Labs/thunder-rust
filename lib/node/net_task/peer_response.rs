@@ -19,7 +19,7 @@ fn disconnect_invalid_responder(
     ctxt: &NetTaskContext,
     key: ConnectionKey,
 ) -> Result<(), Error> {
-    let () = ctxt.net.disconnect_invalid_peer(&ctxt.env, key)?;
+    let () = ctxt.net.disconnect_invalid_peer(key);
     Ok(())
 }
 

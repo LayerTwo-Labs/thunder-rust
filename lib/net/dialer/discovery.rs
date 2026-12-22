@@ -42,10 +42,11 @@ impl Dialer {
             };
             match self
                 .net
-                .try_dial_discovered_peer(self.env.clone(), addr, now)
+                .try_dial_discovered_peer(self.env.clone(), addr)
                 .into_nested()
             {
-                Ok(Ok(DialOutcome::Started)) => {
+                Ok(Ok(DialOutcome::Started(key))) => {
+                    let () = self.discovery_pool.record_attempt(key.addr, now);
                     tracing::debug!(%addr, "dialing discovered peer");
                     dialed += 1;
                 }
@@ -68,14 +69,24 @@ impl Dialer {
                         ErrorChain::new(&non_fatal_err),
                     );
                     match non_fatal_err {
+                        error::JfyiDialPeer::AlreadyConnected(
+                            error::AlreadyConnected(existing),
+                        ) => {
+                            let _: bool = self.discovery_pool.remove_untried(
+                                CanonicalSocketAddr::new(existing),
+                            );
+                        }
                         error::JfyiDialPeer::CidsExhausted => {
                             return Ok(DialBatchOutcome::CapacityReached);
                         }
-                        error::JfyiDialPeer::AlreadyConnected(_)
-                        | error::JfyiDialPeer::InvalidRemoteAddress(_)
+                        error::JfyiDialPeer::InvalidRemoteAddress(_)
                         | error::JfyiDialPeer::InvalidServerName(_)
-                        | error::JfyiDialPeer::ReconnectBlocked
-                        | error::JfyiDialPeer::UnspecifiedPeerIp(_) => {}
+                        | error::JfyiDialPeer::UnspecifiedPeerIp(_) => {
+                            let () = self
+                                .discovery_pool
+                                .evict_and_cooldown(addr, now);
+                        }
+                        error::JfyiDialPeer::ReconnectBlocked => {}
                     }
                 }
                 Err(fatal_err) => {
@@ -96,9 +107,9 @@ impl Dialer {
     ) -> Result<RefillCandidates, error::FatalError> {
         let rotxn = self.env.read_txn().map_err(EnvError::from)?;
         let verified_reachable_addrs =
-            self.net.verified_reachable_peers.addrs(&rotxn)?;
+            self.verified_reachable_peers.addrs(&rotxn)?;
         let (verified_reachable_raw, untried_raw) = {
-            let discovery_pool = self.net.discovery_pool.lock();
+            let discovery_pool = &self.discovery_pool;
             let verified_reachable: Vec<CanonicalSocketAddr> =
                 verified_reachable_addrs
                     .iter()
@@ -143,7 +154,7 @@ impl Dialer {
                         .known_peers
                         .contains_key(&rotxn, &canonical.into())?
                     || !self.net.ip_families.supports(canonical)
-                    || self.net.is_own_listen_addr(canonical)
+                    || self.is_own_listen_addr(canonical)
                     || active_peers_read.contains_key(&canonical)
                 {
                     continue;
@@ -167,7 +178,7 @@ impl Dialer {
         let dial_budget = {
             let active_peers_read = self.net.active_peers.read();
             let available =
-                Net::available_discovered_outbound_slots(&active_peers_read);
+                Self::available_discovered_outbound_slots(&active_peers_read);
             let connecting_budget = MAX_CONCURRENT_DISCOVERED_DIALS
                 .saturating_sub(Net::in_flight_discovered_dials(
                     &active_peers_read,
@@ -229,13 +240,7 @@ impl Dialer {
         candidates: HashSet<CanonicalSocketAddr>,
     ) -> Result<(), error::FatalError> {
         let now = Instant::now();
-        let inserted = self.net.add_untried_peers(
-            &self.env,
-            from_peer,
-            candidates,
-            now,
-            &mut self.rng,
-        )?;
+        let inserted = self.add_untried_peers(from_peer, candidates, now)?;
         if inserted > 0 {
             let () = self.refill_outbound_slots(now)?;
         }
@@ -258,7 +263,7 @@ impl Dialer {
         }
         if !known_aliases.is_empty() {
             if !may_reconnect {
-                let () = self.net.forget_discovered_peer(&self.env, addr)?;
+                let () = self.forget_discovered_peer(addr)?;
                 for peer_addr in &known_aliases {
                     let () = self.clear_retry_state(peer_addr);
                     let _: bool = self
@@ -275,13 +280,11 @@ impl Dialer {
                     self.schedule_known_retry(peer_addr, known_aliases, now)?;
             }
         } else if !may_reconnect {
-            let () = self.net.forget_discovered_peer(&self.env, addr)?;
+            let () = self.forget_discovered_peer(addr)?;
         } else if !initial_heartbeat_accepted {
-            let () = self
-                .net
-                .record_discovered_dial_failure(&self.env, addr, now)?;
+            let () = self.record_discovered_dial_failure(addr, now)?;
         } else {
-            let () = self.net.discovery_pool.lock().record_cooldown(addr, now);
+            let () = self.discovery_pool.record_cooldown(addr, now);
         }
         let () = self.refill_outbound_slots(now)?;
         Ok(())

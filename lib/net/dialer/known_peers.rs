@@ -11,7 +11,7 @@ use sneed::{DbError, EnvError};
 use crate::{
     net::{
         CanonicalPeerAddress, CanonicalSocketAddr, ConnectionKey,
-        dialer::{Dialer, PendingDialReady},
+        dialer::{Dialer, PendingDialReady, PendingResolution},
         error,
     },
     types::net::ResolvedPeerAddress,
@@ -38,10 +38,11 @@ impl Dialer {
         );
         let ip_addr = match peer_addr.host() {
             url::Host::Domain(_) => {
-                let () = self.schedule_resolve_and_dial(
+                let () = self.schedule_dial(
                     peer_addr,
                     known_aliases,
                     delay,
+                    PendingResolution::Resolve,
                 );
                 return Ok(());
             }
@@ -52,11 +53,11 @@ impl Dialer {
             ip_addr,
             peer_addr.as_peer_address().port,
         ));
-        let () = self.schedule_dial_resolved(
+        let () = self.schedule_dial(
             peer_addr,
-            resolved,
             known_aliases,
             delay,
+            PendingResolution::Resolved(resolved),
         );
         Ok(())
     }
@@ -97,10 +98,11 @@ impl Dialer {
             {
                 continue;
             }
-            let () = self.schedule_resolve_and_dial(
+            let () = self.schedule_dial(
                 peer_addr.clone(),
                 HashSet::from([peer_addr]),
                 Duration::ZERO,
+                PendingResolution::Resolve,
             );
         }
         Ok(())
@@ -163,11 +165,11 @@ impl Dialer {
                     ErrorChain::new(non_fatal_err),
                 );
                 if let (_, Some(next_resolved)) = resolved.pop_first_ip_addr() {
-                    let () = self.schedule_dial_resolved(
+                    let () = self.schedule_dial(
                         peer_addr.clone(),
-                        next_resolved,
                         known_aliases,
                         Duration::ZERO,
+                        PendingResolution::Resolved(next_resolved),
                     );
                 } else {
                     match peer_addr.host() {

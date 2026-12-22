@@ -16,7 +16,7 @@ pub(in crate::net) type ConfirmedSelfAddresses =
 #[derive(Debug)]
 struct SkipVerificationExceptSelf {
     own_server_cert: Arc<[u8]>,
-    self_connection: Option<(CanonicalSocketAddr, ConfirmedSelfAddresses)>,
+    self_connection: (CanonicalSocketAddr, ConfirmedSelfAddresses),
 }
 
 impl SkipVerificationExceptSelf {
@@ -25,7 +25,7 @@ impl SkipVerificationExceptSelf {
 
     fn new(
         own_server_cert: Arc<[u8]>,
-        self_connection: Option<(CanonicalSocketAddr, ConfirmedSelfAddresses)>,
+        self_connection: (CanonicalSocketAddr, ConfirmedSelfAddresses),
     ) -> Arc<Self> {
         Arc::new(Self {
             own_server_cert,
@@ -77,11 +77,10 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerificationExceptSelf {
                 .signature_verification_algorithms,
         )?;
         if cert.as_ref() == self.own_server_cert.as_ref() {
-            if let Some((addr, self_addresses)) = &self.self_connection {
-                let mut self_addresses = self_addresses.lock();
-                if self_addresses.len() < Self::MAX_CONFIRMED_SELF_ADDRS {
-                    let _inserted: bool = self_addresses.insert(*addr);
-                }
+            let (addr, self_addresses) = &self.self_connection;
+            let mut self_addresses = self_addresses.lock();
+            if self_addresses.len() < Self::MAX_CONFIRMED_SELF_ADDRS {
+                let _inserted: bool = self_addresses.insert(*addr);
             }
             tracing::debug!("refusing self-connection");
             return Err(rustls::Error::InvalidCertificate(
@@ -100,7 +99,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerificationExceptSelf {
 
 pub(in crate::net) fn configure_client(
     own_server_cert: Arc<[u8]>,
-    self_connection: Option<(CanonicalSocketAddr, ConfirmedSelfAddresses)>,
+    self_connection: (CanonicalSocketAddr, ConfirmedSelfAddresses),
 ) -> Result<ClientConfig, error::ConfigureClient> {
     let crypto_provider = Arc::new(rustls::crypto::ring::default_provider());
     let crypto = rustls::ClientConfig::builder_with_provider(crypto_provider)
@@ -174,15 +173,13 @@ pub(in crate::net) fn bind_server_endpoint(
     let runtime = quinn::default_runtime().ok_or_else(|| {
         error::Error::Quinn(std::io::Error::other("no async runtime found"))
     })?;
-    let mut endpoint = Endpoint::new(
+    let endpoint = Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(config),
         socket,
         runtime,
     )
     .map_err(error::Error::Quinn)?;
-    let client_cfg = configure_client(cert_der.clone(), None)?;
-    endpoint.set_default_client_config(client_cfg);
     Ok(BoundServerEndpoint {
         endpoint,
         ip_families,

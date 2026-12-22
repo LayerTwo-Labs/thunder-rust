@@ -7,12 +7,13 @@ use std::{
 };
 
 use rand::seq::SliceRandom as _;
-use sneed::{DbError, Env, EnvError, RwTxnError};
+use sneed::{DbError, EnvError, RwTxnError};
 
 use crate::{
     net::{
         ActivePeers, CanonicalSocketAddr, ConnectionDirection, ConnectionKey,
-        DialSource, Net, PeerRequest, error, peer_message::GetPeersRequest,
+        DialSource, PeerRequest, dialer::Dialer, error,
+        peer_message::GetPeersRequest,
     },
     types::Network,
 };
@@ -114,7 +115,7 @@ where
     peers
 }
 
-impl Net {
+impl Dialer {
     pub(in crate::net) fn known_outbound_connections(
         active_peers: &ActivePeers,
     ) -> usize {
@@ -152,30 +153,26 @@ impl Net {
         &self,
         addr: CanonicalSocketAddr,
     ) -> bool {
-        if self.confirmed_self_addrs.lock().contains(&addr) {
+        if self.net.confirmed_self_addrs.lock().contains(&addr) {
             return true;
         }
-        if self.listen_addr.ip().is_unspecified() {
-            self.ip_families.supports(addr)
+        if self.net.listen_addr.ip().is_unspecified() {
+            self.net.ip_families.supports(addr)
                 && addr.ip().is_loopback()
-                && addr.port() == self.listen_addr.port()
+                && addr.port() == self.net.listen_addr.port()
         } else {
-            self.listen_addr == addr
+            self.net.listen_addr == addr
         }
     }
 
     /// Remove `addr` from the untried and verified-reachable peer lists after a
     /// non-recoverable peer-exchange disconnect.
     pub(in crate::net) fn forget_discovered_peer(
-        &self,
-        env: &Env<heed::WithoutTls>,
+        &mut self,
         addr: CanonicalSocketAddr,
     ) -> Result<(), error::FatalError> {
-        let () = self
-            .discovery_pool
-            .lock()
-            .evict_and_cooldown(addr, Instant::now());
-        let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
+        let () = self.discovery_pool.evict_and_cooldown(addr, Instant::now());
+        let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
         let _: bool = self.verified_reachable_peers.delete(&mut rwtxn, addr)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
         Ok(())
@@ -187,8 +184,7 @@ impl Net {
     /// `verified_reachable_peers` once they have failed repeatedly after going
     /// unverified for at least 7 days.
     pub(in crate::net) fn record_discovered_dial_failure(
-        &self,
-        env: &Env<heed::WithoutTls>,
+        &mut self,
         addr: CanonicalSocketAddr,
         now: Instant,
     ) -> Result<(), error::FatalError> {
@@ -196,21 +192,20 @@ impl Net {
         const MIN_VERIFIED_REACHABLE_FAIL_AGE: Duration =
             Duration::from_secs(7 * 24 * 60 * 60);
         let has_accepted_peer = self
+            .net
             .active_peers
             .read()
             .values()
             .any(|handle| handle.initial_heartbeat_accepted());
-        let failed_attempts = self.discovery_pool.lock().record_failure(
-            addr,
-            now,
-            has_accepted_peer,
-        );
+        let failed_attempts =
+            self.discovery_pool
+                .record_failure(addr, now, has_accepted_peer);
         if has_accepted_peer
             && failed_attempts >= MAX_VERIFIED_REACHABLE_FAILURES
         {
             let now = UnixTimestampSecs::now();
             let is_stale_verified_reachable = {
-                let rotxn = env.read_txn().map_err(EnvError::from)?;
+                let rotxn = self.env.read_txn().map_err(EnvError::from)?;
                 self.verified_reachable_peers
                     .try_get(&rotxn, addr)?
                     .is_some_and(|last_success_at| {
@@ -221,7 +216,7 @@ impl Net {
                     })
             };
             if is_stale_verified_reachable {
-                let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
+                let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
                 let _: bool =
                     self.verified_reachable_peers.delete(&mut rwtxn, addr)?;
                 rwtxn.commit().map_err(RwTxnError::from)?;
@@ -233,15 +228,12 @@ impl Net {
     /// Forward `addr` to a bounded random subset (`ANNOUNCEMENT_FANOUT`) of
     /// active peers with an accepted initial heartbeat that support peer
     /// exchange.
-    fn announce_peer<R>(&self, addr: CanonicalSocketAddr, rng: &mut R)
-    where
-        R: rand::CryptoRng,
-    {
+    fn announce_peer(&mut self, addr: CanonicalSocketAddr) {
         const ANNOUNCEMENT_FANOUT: usize = 2;
         // Collect recipients under the read lock, then drop it before pushing
         // messages (which also acquires a read lock).
         let mut recipients: Vec<ConnectionKey> = {
-            let active_peers_read = self.active_peers.read();
+            let active_peers_read = self.net.active_peers.read();
             active_peers_read
                 .iter()
                 .filter_map(|(&peer, handle)| {
@@ -250,7 +242,7 @@ impl Net {
                     }
                     let _: ExchangeableSocketAddr =
                         ExchangeableSocketAddr::for_peer(
-                            self.network,
+                            self.net.network,
                             peer,
                             addr,
                         )?;
@@ -261,37 +253,26 @@ impl Net {
                 })
                 .collect()
         };
-        recipients.shuffle(rng);
+        recipients.shuffle(&mut self.rng);
         recipients.truncate(ANNOUNCEMENT_FANOUT);
         for recipient in recipients {
             let msg = PeerRequest::AnnouncePeer(addr.socket_addr());
-            let _: bool = self.push_internal_message(msg.into(), recipient);
+            let _: bool = self.net.push_internal_message(msg.into(), recipient);
         }
     }
 
-    pub(in crate::net) fn on_peer_listening<R>(
-        &self,
-        key: ConnectionKey,
-        rng: &mut R,
-    ) where
-        R: rand::CryptoRng,
-    {
-        if self.has_active_connection(key) {
-            let () = self.announce_peer(key.addr, rng);
+    pub(in crate::net) fn on_peer_listening(&mut self, key: ConnectionKey) {
+        if self.net.has_active_connection(key) {
+            let () = self.announce_peer(key.addr);
         }
     }
 
-    pub(in crate::net) fn on_initial_heartbeat_accepted<R>(
-        &self,
-        env: &Env<heed::WithoutTls>,
+    pub(in crate::net) fn on_initial_heartbeat_accepted(
+        &mut self,
         key: ConnectionKey,
-        rng: &mut R,
-    ) -> Result<(), error::FatalError>
-    where
-        R: rand::CryptoRng,
-    {
+    ) -> Result<(), error::FatalError> {
         let is_discovered = {
-            let active_peers_read = self.active_peers.read();
+            let active_peers_read = self.net.active_peers.read();
             let Some(handle) = active_peers_read.get(&key.addr) else {
                 return Ok(());
             };
@@ -306,10 +287,10 @@ impl Net {
                 },
             }
         };
-        let () = self.discovery_pool.lock().mark_verified_reachable(key.addr);
+        let () = self.discovery_pool.mark_verified_reachable(key.addr);
         if is_discovered && let Some(last_success_at) = UnixTimestampSecs::now()
         {
-            let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
+            let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
             let () = self.verified_reachable_peers.put(
                 &mut rwtxn,
                 key.addr,
@@ -317,47 +298,46 @@ impl Net {
             )?;
             rwtxn.commit().map_err(RwTxnError::from)?;
         }
-        let () = self.announce_peer(key.addr, rng);
+        let () = self.announce_peer(key.addr);
         Ok(())
     }
 
     /// Filter and insert discovered candidate addresses into the untried pool.
     /// Returns the number of newly inserted addresses.
-    pub(in crate::net) fn add_untried_peers<R>(
-        &self,
-        env: &Env<heed::WithoutTls>,
+    pub(in crate::net) fn add_untried_peers(
+        &mut self,
         from_peer: CanonicalSocketAddr,
         candidates: HashSet<CanonicalSocketAddr>,
         now: Instant,
-        rng: &mut R,
-    ) -> Result<usize, error::FatalError>
-    where
-        R: rand::CryptoRng,
-    {
+    ) -> Result<usize, error::FatalError> {
         let candidate_addrs: Vec<ExchangeableSocketAddr> = {
-            let active_peers_read = self.active_peers.read();
+            let active_peers_read = self.net.active_peers.read();
             candidates
                 .into_iter()
                 .filter_map(|addr| {
                     let exchangeable = ExchangeableSocketAddr::for_peer(
-                        self.network,
+                        self.net.network,
                         from_peer,
                         addr,
                     )?;
                     let canonical = exchangeable.addr();
-                    (self.ip_families.supports(canonical)
+                    (self.net.ip_families.supports(canonical)
                         && !self.is_own_listen_addr(canonical)
                         && !active_peers_read.contains_key(&canonical))
                     .then_some(exchangeable)
                 })
                 .collect()
         };
+        if candidate_addrs.is_empty() {
+            return Ok(0);
+        }
         let valid: Vec<ExchangeableSocketAddr> = {
-            let rotxn = env.read_txn().map_err(EnvError::from)?;
+            let rotxn = self.env.read_txn().map_err(EnvError::from)?;
             let mut valid = Vec::with_capacity(candidate_addrs.len());
             for exchangeable in candidate_addrs {
                 let canonical = exchangeable.addr();
                 if self
+                    .net
                     .known_peers
                     .contains_key(&rotxn, &canonical.into())
                     .map_err(DbError::from)?
@@ -371,10 +351,18 @@ impl Net {
             }
             valid
         };
-        let mut discovery_pool = self.discovery_pool.lock();
+        if valid.is_empty() {
+            return Ok(0);
+        }
+        let discovery_pool = &mut self.discovery_pool;
         let mut inserted = 0;
         for addr in valid {
-            if discovery_pool.insert_untried(from_peer, addr, now, rng) {
+            if discovery_pool.insert_untried(
+                from_peer,
+                addr,
+                now,
+                &mut self.rng,
+            ) {
                 inserted += 1;
             }
         }

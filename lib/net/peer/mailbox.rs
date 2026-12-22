@@ -19,6 +19,7 @@ use crate::{
         message::{Request, RequestMessage},
         request_queue,
     },
+    types::Version,
     util::join_set,
 };
 
@@ -54,7 +55,7 @@ pub enum MailboxItem {
     /// Signals that a heartbeat message should be sent to the peer
     Heartbeat,
     /// Signals that the peer's initial heartbeat was accepted
-    InitialHeartbeatAccepted,
+    InitialHeartbeatAccepted(Version),
     /// Internal messages from the connection task / net task / node
     InternalMessage(InternalMessage),
     /// Request received from peer
@@ -114,7 +115,7 @@ impl Receiver {
         self,
         connection: Connection,
         stage: Arc<AtomicConnectionStage>,
-        initial_heartbeat_accepted_rx: oneshot::Receiver<()>,
+        initial_heartbeat_accepted_rx: oneshot::Receiver<Version>,
     ) -> impl Stream<Item = MailboxItem> + Unpin {
         let Self {
             internal_message_rx,
@@ -124,11 +125,10 @@ impl Receiver {
             request_queue_err_rx,
         } = self;
         let (peer_response_tx, peer_response_rx) = mpsc::unbounded();
-        let initial_heartbeat_accepted_stream = initial_heartbeat_accepted_rx
-            .into_stream()
-            .filter_map(async |res| {
-                res.ok().map(|()| MailboxItem::InitialHeartbeatAccepted)
-            });
+        let initial_heartbeat_accepted_stream =
+            initial_heartbeat_accepted_rx.into_stream().filter_map(
+                async |res| res.ok().map(MailboxItem::InitialHeartbeatAccepted),
+            );
         let internal_message_stream =
             internal_message_rx.map(MailboxItem::InternalMessage);
         let blocking_task_queue_stream =

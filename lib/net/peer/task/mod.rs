@@ -1,6 +1,6 @@
 //! Peer connection task
 
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use bitcoin::hashes::Hash as _;
 use futures::{
@@ -40,6 +40,10 @@ mod request;
 /// distinct peer states; the cache must therefore be bounded.
 const MAX_PEER_STATES: usize = 256;
 
+/// Maximum number of announcements buffered before initial heartbeat
+/// acceptance, matching the announcement limiter's rolling-window capacity.
+const MAX_PENDING_ANNOUNCEMENTS: usize = 16;
+
 /// Maximum number of heartbeats with a peer mainchain tip outside our
 /// mainchain tip's ancestry while our own mainchain tip stays unchanged,
 /// before disconnecting the peer without reconnecting.
@@ -62,7 +66,6 @@ enum DirectionalTaskState {
     Inbound {
         get_peers: InboundGetPeersState,
         pending_announce_listening: bool,
-        pending_peer_exchange: bool,
     },
     /// Outbound connection.
     Outbound,
@@ -80,6 +83,9 @@ struct TaskState {
     peer_state: Option<PeerStateId>,
     /// Known peer states, bounded to [`MAX_PEER_STATES`]
     peer_states: LinkedHashMap<PeerStateId, PeerState>,
+    /// Peer announcements received before the initial heartbeat was accepted,
+    /// bounded by `incoming_announcement_limiter`.
+    pending_announcements: VecDeque<CanonicalSocketAddr>,
     /// Heartbeats received with a peer mainchain tip outside
     /// `local_mainchain_tip`'s ancestry while `local_mainchain_tip` stayed
     /// unchanged (not necessarily consecutive)
@@ -94,6 +100,7 @@ impl Default for TaskState {
             local_mainchain_tip: bitcoin::BlockHash::all_zeros(),
             peer_state: None,
             peer_states: LinkedHashMap::new(),
+            pending_announcements: VecDeque::new(),
             unknown_mainchain_tip_heartbeats: 0,
         }
     }
@@ -180,7 +187,7 @@ fn check_peer_version(version: Version) -> Result<(), Error> {
 pub(in crate::net::peer::task) struct TaskRunner {
     pub ctxt: Arc<ConnectionContext>,
     pub info_tx: mpsc::UnboundedSender<Info>,
-    pub initial_heartbeat_accepted_tx: Option<oneshot::Sender<()>>,
+    pub initial_heartbeat_accepted_tx: Option<oneshot::Sender<Version>>,
     /// Sender for the task's mailbox
     pub mailbox_tx: mailbox::Sender,
     pub peer_addr: CanonicalSocketAddr,
@@ -310,7 +317,6 @@ impl ConnectionTask {
             quinn::Side::Server => DirectionalTaskState::Inbound {
                 get_peers: InboundGetPeersState::NotRequested,
                 pending_announce_listening: false,
-                pending_peer_exchange: false,
             },
             quinn::Side::Client => DirectionalTaskState::Outbound,
         };
@@ -360,8 +366,9 @@ impl ConnectionTask {
                 MailboxItem::Heartbeat => {
                     let () = runner.send_heartbeat()?;
                 }
-                MailboxItem::InitialHeartbeatAccepted => {
-                    let () = runner.handle_initial_heartbeat_accepted()?;
+                MailboxItem::InitialHeartbeatAccepted(version) => {
+                    let () =
+                        runner.handle_initial_heartbeat_accepted(version)?;
                 }
                 MailboxItem::PeerRequest((request, response_tx)) => {
                     let () = runner

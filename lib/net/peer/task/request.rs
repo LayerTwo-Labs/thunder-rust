@@ -13,18 +13,18 @@ use crate::{
         peer::{
             AtomicConnectionStage, Connection, ConnectionStage, Info,
             MIN_PEER_EXCHANGE_VERSION, PeerState, Request,
-            error::{self, Error, blocking_task},
+            error::{self, Error},
             mailbox::ForwardResponseItem,
             message::{self, GetPeersRequest, RequestMessage, ResponseMessage},
             request_queue,
             task::{
-                DirectionalTaskState, InboundGetPeersState, TaskRunner,
-                check_peer_version,
+                DirectionalTaskState, InboundGetPeersState,
+                MAX_PENDING_ANNOUNCEMENTS, TaskRunner, check_peer_version,
             },
         },
         peer_exchange::select_peers,
     },
-    types::{AuthorizedTransaction, Block, BlockHash, Header},
+    types::{AuthorizedTransaction, Block, BlockHash, Header, Version},
 };
 
 fn enable_peer_exchange(
@@ -81,30 +81,34 @@ impl TaskRunner {
     fn handle_announce_peer(&mut self, addr: SocketAddr) -> Result<(), Error> {
         let initial_heartbeat_accepted =
             self.stage.load().initial_heartbeat_accepted();
-        match &mut self.state.directional_state {
-            DirectionalTaskState::Inbound {
-                pending_peer_exchange,
-                ..
-            } => {
-                if initial_heartbeat_accepted {
+        if initial_heartbeat_accepted {
+            match &mut self.state.directional_state {
+                DirectionalTaskState::Inbound { .. } => {
                     let _prev: ConnectionStage =
                         self.stage.upgrade(ConnectionStage::PeerExchange);
-                } else {
-                    *pending_peer_exchange = true;
                 }
+                DirectionalTaskState::Outbound => {}
             }
-            DirectionalTaskState::Outbound => {}
         }
         let addr = CanonicalSocketAddr::new(addr);
-        if initial_heartbeat_accepted
-            && self
-                .state
-                .incoming_announcement_limiter
-                .try_allow(addr, Instant::now())
+        if !self
+            .state
+            .incoming_announcement_limiter
+            .try_allow(addr, Instant::now())
         {
+            return Ok(());
+        }
+        if initial_heartbeat_accepted {
             self.info_tx
                 .unbounded_send(Info::PeerAddressAnnounced(addr))
                 .map_err(|_| Error::SendInfo)?;
+        } else {
+            if self.state.pending_announcements.len()
+                >= MAX_PENDING_ANNOUNCEMENTS
+            {
+                let _dropped = self.state.pending_announcements.pop_front();
+            }
+            self.state.pending_announcements.push_back(addr);
         }
         Ok(())
     }
@@ -201,35 +205,33 @@ impl TaskRunner {
         let initial_heartbeat_accepted =
             self.stage.load().initial_heartbeat_accepted();
         match &mut self.state.directional_state {
-            DirectionalTaskState::Inbound {
-                get_peers,
-                pending_peer_exchange,
-                ..
-            } => match get_peers {
-                InboundGetPeersState::NotRequested => {
-                    if initial_heartbeat_accepted {
-                        let _prev: ConnectionStage =
-                            self.stage.upgrade(ConnectionStage::PeerExchange);
-                        *get_peers = InboundGetPeersState::Served;
-                        let () = self.queue_peers_response(response_tx);
-                        Ok(())
-                    } else {
-                        *pending_peer_exchange = true;
-                        *get_peers =
-                            InboundGetPeersState::PendingInitialHeartbeat(
-                                response_tx,
-                            );
+            DirectionalTaskState::Inbound { get_peers, .. } => {
+                match get_peers {
+                    InboundGetPeersState::NotRequested => {
+                        if initial_heartbeat_accepted {
+                            let _prev: ConnectionStage = self
+                                .stage
+                                .upgrade(ConnectionStage::PeerExchange);
+                            *get_peers = InboundGetPeersState::Served;
+                            let () = self.queue_peers_response(response_tx);
+                            Ok(())
+                        } else {
+                            *get_peers =
+                                InboundGetPeersState::PendingInitialHeartbeat(
+                                    response_tx,
+                                );
+                            Ok(())
+                        }
+                    }
+                    InboundGetPeersState::PendingInitialHeartbeat(_)
+                    | InboundGetPeersState::Served => {
+                        // Dropping response_tx closes the stream so the
+                        // requester sees EOF.
+                        tracing::debug!("ignoring unexpected GetPeers request");
                         Ok(())
                     }
                 }
-                InboundGetPeersState::PendingInitialHeartbeat(_)
-                | InboundGetPeersState::Served => {
-                    // Dropping response_tx closes the stream so the
-                    // requester sees EOF.
-                    tracing::debug!("ignoring unexpected GetPeers request");
-                    Ok(())
-                }
-            },
+            }
             DirectionalTaskState::Outbound => {
                 // Dropping response_tx closes the stream so the
                 // requester sees EOF.
@@ -256,7 +258,6 @@ impl TaskRunner {
         if !state_changed {
             return Ok(());
         }
-        let is_outbound = self.is_outbound();
         let ctxt = Arc::clone(&self.ctxt);
         let initial_heartbeat_accepted_tx = if is_first_heartbeat {
             self.initial_heartbeat_accepted_tx.take()
@@ -265,7 +266,6 @@ impl TaskRunner {
         };
         let info_tx = self.info_tx.clone();
         let request_queue = self.mailbox_tx.request_tx.clone();
-        let stage = Arc::clone(&self.stage);
         self.mailbox_tx
             .blocking_task_queue_tx
             .unbounded_send(Box::new(move || {
@@ -275,24 +275,9 @@ impl TaskRunner {
                     &request_queue,
                     &new_peer_state,
                 )?;
-                if is_first_heartbeat {
-                    let _prev: ConnectionStage = stage
-                        .upgrade(ConnectionStage::InitialHeartbeatAccepted);
-                }
-                if new_peer_state.version >= MIN_PEER_EXCHANGE_VERSION {
-                    let () = enable_peer_exchange(
-                        &stage,
-                        is_outbound,
-                        &request_queue,
-                    )?;
-                }
-                if is_first_heartbeat {
-                    if let Some(tx) = initial_heartbeat_accepted_tx {
-                        let _send_err: Result<(), ()> = tx.send(());
-                    }
-                    info_tx
-                        .unbounded_send(Info::InitialHeartbeatAccepted)
-                        .map_err(|_| blocking_task::TaskError::SendInfo)?;
+                if let Some(tx) = initial_heartbeat_accepted_tx {
+                    let _send_err: Result<(), Version> =
+                        tx.send(new_peer_state.version);
                 }
                 Ok(())
             }))
@@ -301,16 +286,30 @@ impl TaskRunner {
 
     pub(in crate::net::peer::task) fn handle_initial_heartbeat_accepted(
         &mut self,
+        version: Version,
     ) -> Result<(), Error> {
+        let _prev: ConnectionStage = self
+            .stage
+            .upgrade(ConnectionStage::InitialHeartbeatAccepted);
+        let () = self
+            .info_tx
+            .unbounded_send(Info::InitialHeartbeatAccepted)
+            .map_err(|_| Error::SendInfo)?;
+        let supports_peer_exchange = version >= MIN_PEER_EXCHANGE_VERSION;
+        if supports_peer_exchange {
+            let () = enable_peer_exchange(
+                &self.stage,
+                self.is_outbound(),
+                &self.mailbox_tx.request_tx,
+            )?;
+        }
         let pending_response_tx = match &mut self.state.directional_state {
             DirectionalTaskState::Inbound {
                 get_peers,
                 pending_announce_listening,
-                pending_peer_exchange,
             } => {
                 if *pending_announce_listening {
                     *pending_announce_listening = false;
-                    *pending_peer_exchange = false;
                     let prev: ConnectionStage =
                         self.stage.upgrade(ConnectionStage::PeerListening);
                     if !prev.peer_is_listening() {
@@ -319,10 +318,6 @@ impl TaskRunner {
                             .unbounded_send(Info::ListeningPeer)
                             .map_err(|_| Error::SendInfo)?;
                     }
-                } else if *pending_peer_exchange {
-                    *pending_peer_exchange = false;
-                    let _prev: ConnectionStage =
-                        self.stage.upgrade(ConnectionStage::PeerExchange);
                 }
                 match std::mem::replace(get_peers, InboundGetPeersState::Served)
                 {
@@ -338,6 +333,16 @@ impl TaskRunner {
             }
             DirectionalTaskState::Outbound => None,
         };
+        if supports_peer_exchange {
+            for addr in self.state.pending_announcements.drain(..) {
+                let () = self
+                    .info_tx
+                    .unbounded_send(Info::PeerAddressAnnounced(addr))
+                    .map_err(|_| Error::SendInfo)?;
+            }
+        } else {
+            self.state.pending_announcements.clear();
+        }
         if let Some(response_tx) = pending_response_tx {
             let () = self.queue_peers_response(response_tx);
         }

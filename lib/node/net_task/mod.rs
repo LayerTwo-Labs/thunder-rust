@@ -213,8 +213,7 @@ impl NetTask {
                     "rejecting invalid tip from peer"
                 );
                 if let Some(key) = key {
-                    let () =
-                        ctxt.net.disconnect_invalid_peer(&ctxt.env, key)?;
+                    let () = ctxt.net.disconnect_invalid_peer(key);
                 }
                 false
             }

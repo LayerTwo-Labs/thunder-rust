@@ -19,7 +19,9 @@ use crate::{
         MAX_CONCURRENT_HANDSHAKES, Net, PeerRequest, PeerResponse,
         RemovedInvalidPeer,
         dialer::{ConnectResultTx, Dialer, DialerEvent},
-        error, peer, peer_message,
+        error, peer,
+        peer_exchange::VerifiedReachablePeers,
+        peer_message,
     },
     types::{
         AuthorizedTransaction, Block, Header, Tip, net::ResolvedPeerAddress,
@@ -63,6 +65,7 @@ pub(in crate::net) enum DriverCommand {
     ManualDisconnect {
         key: ConnectionKey,
         known_aliases: HashSet<CanonicalPeerAddress>,
+        was_discovered: bool,
         was_outbound: bool,
     },
 }
@@ -121,7 +124,6 @@ fn accept_connections(
 
 struct DriverState {
     dialer: Dialer,
-    env: Env<heed::WithoutTls>,
     net: Net,
     started: bool,
 }
@@ -135,12 +137,16 @@ impl DriverState {
     ) -> Result<Option<Event>, error::FatalError> {
         tracing::warn!(%key, ?request, ?response, "Invalid response from peer");
         if let Some(RemovedInvalidPeer {
+            key,
             known_aliases,
             was_outbound,
-        }) = self.net.remove_invalid_peer(&self.env, key)?
+        }) = self.net.remove_invalid_peer(key)
         {
-            let () =
-                self.dialer.on_invalid_peer(known_aliases, was_outbound)?;
+            let () = self.dialer.on_invalid_peer(
+                key,
+                known_aliases,
+                was_outbound,
+            )?;
         }
         Ok(None)
     }
@@ -323,21 +329,26 @@ impl DriverState {
                         let () = self.dialer.on_peer_forgotten(peer_addr);
                     }
                     DriverCommand::InvalidPeer(RemovedInvalidPeer {
+                        key,
                         known_aliases,
                         was_outbound,
                     }) => {
-                        let () = self
-                            .dialer
-                            .on_invalid_peer(known_aliases, was_outbound)?;
+                        let () = self.dialer.on_invalid_peer(
+                            key,
+                            known_aliases,
+                            was_outbound,
+                        )?;
                     }
                     DriverCommand::ManualDisconnect {
                         key,
                         known_aliases,
+                        was_discovered,
                         was_outbound,
                     } => {
                         let () = self.dialer.on_manual_disconnect(
                             key,
                             known_aliases,
+                            was_discovered,
                             was_outbound,
                         )?;
                     }
@@ -372,12 +383,14 @@ pub(crate) struct Driver {
     net: Net,
     peer_info_rx: mpsc::UnboundedReceiver<(ConnectionKey, Option<peer::Info>)>,
     rng: ChaCha20Rng,
+    verified_reachable_peers: VerifiedReachablePeers,
 }
 
 impl Driver {
     pub(in crate::net) fn new(
         net: Net,
         env: Env<heed::WithoutTls>,
+        verified_reachable_peers: VerifiedReachablePeers,
         peer_info_rx: mpsc::UnboundedReceiver<(
             ConnectionKey,
             Option<peer::Info>,
@@ -391,6 +404,7 @@ impl Driver {
             net,
             peer_info_rx,
             rng,
+            verified_reachable_peers,
         }
     }
 
@@ -403,9 +417,14 @@ impl Driver {
             net,
             peer_info_rx,
             rng,
+            verified_reachable_peers,
         } = self;
-        let (dialer, dialer_stream) =
-            Dialer::new(net.clone(), env.clone(), rng);
+        let (dialer, dialer_stream) = Dialer::new(
+            net.clone(),
+            env.clone(),
+            verified_reachable_peers,
+            rng,
+        );
         let accept_stream = accept_connections(env.clone(), net.clone());
         let peer_info_stream =
             StreamNotifyClose::new(peer_info_rx).map(DriverItem::PeerInfo);
@@ -418,7 +437,6 @@ impl Driver {
         ]);
         let state = DriverState {
             dialer,
-            env,
             net,
             started: false,
         };
