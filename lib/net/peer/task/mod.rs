@@ -133,7 +133,7 @@ impl TaskState {
                 .get_mainchain_tip(rotxn)
                 .map_err(archive::Error::from)?
                 .block_hash();
-            self.update_local_tip(local_main_tip);
+            let () = self.update_local_tip(local_main_tip);
             let Some(local_main_tip) =
                 NonZeroBitcoinBlockHash::new(local_main_tip)
             else {
@@ -343,9 +343,6 @@ impl ConnectionTask {
         while let Some(mailbox_item) = mailbox_stream.next().await {
             match mailbox_item {
                 MailboxItem::Error(err) => return Err(err.into()),
-                MailboxItem::InternalMessage(msg) => {
-                    let () = runner.handle_internal_message(msg)?;
-                }
                 MailboxItem::ForwardResponse(ForwardResponseItem {
                     serialized_response,
                     response_tx,
@@ -370,6 +367,9 @@ impl ConnectionTask {
                     let () =
                         runner.handle_initial_heartbeat_accepted(version)?;
                 }
+                MailboxItem::InternalMessage(msg) => {
+                    let () = runner.handle_internal_message(msg)?;
+                }
                 MailboxItem::PeerRequest((request, response_tx)) => {
                     let () = runner
                         .handle_peer_request(response_tx, request)
@@ -391,7 +391,7 @@ impl ConnectionTask {
                     };
                     if runner.info_tx.unbounded_send(info).is_err() {
                         tracing::error!("Failed to send response info")
-                    };
+                    }
                 }
             }
         }

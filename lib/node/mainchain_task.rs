@@ -628,8 +628,9 @@ impl MainchainTaskHandle {
         let mut initial_mainchain_sync_status_rx =
             self.initial_mainchain_sync_status_rx.clone();
         let _initial_mainchain_sync_status = initial_mainchain_sync_status_rx
-            .wait_for(|status| {
-                matches!(*status, InitialMainchainSyncStatus::Complete)
+            .wait_for(|status| match *status {
+                InitialMainchainSyncStatus::Pending => false,
+                InitialMainchainSyncStatus::Complete => true,
             })
             .await
             .map_err(|_| error::NotSynced)?;

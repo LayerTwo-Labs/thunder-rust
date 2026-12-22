@@ -183,7 +183,7 @@ impl Dialer {
     /// exponential cooldown while we have an active peer with an accepted
     /// initial heartbeat, and evicts stale entries from
     /// `verified_reachable_peers` once they have failed repeatedly after going
-    /// unverified for at least 7 days.
+    /// unverified long enough to become stale.
     pub(in crate::net) fn record_discovered_dial_failure(
         &mut self,
         addr: CanonicalSocketAddr,

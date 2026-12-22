@@ -324,10 +324,10 @@ impl<'de> Deserialize<'de> for RequestMessage {
         let res = match Repr::deserialize(deserializer)? {
             Repr::AnnounceListening => Request::AnnounceListening.into(),
             Repr::AnnouncePeer(addr) => Request::AnnouncePeer(addr).into(),
-            Repr::Heartbeat(heartbeat) => heartbeat.into(),
             Repr::GetBlock(request) => request.into(),
             Repr::GetHeaders(request) => request.into(),
             Repr::GetPeers(request) => request.into(),
+            Repr::Heartbeat(heartbeat) => heartbeat.into(),
             Repr::PushTransaction(request) => request.into(),
         };
         Ok(res)

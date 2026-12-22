@@ -195,7 +195,7 @@ impl Dialer {
         verified_reachable.shuffle(&mut self.rng);
         untried.shuffle(&mut self.rng);
         // Randomly assign an odd slot to avoid always favoring one list.
-        let verified_reachable_gets_odd_slot = self.rng.random_range(0..2) == 0;
+        let verified_reachable_gets_odd_slot = self.rng.random::<bool>();
         let verified_reachable_budget = dial_budget / 2
             + usize::from(
                 dial_budget % 2 == 1 && verified_reachable_gets_odd_slot,

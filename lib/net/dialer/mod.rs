@@ -40,7 +40,8 @@ pub(in crate::net) type ConnectResultTx =
     oneshot::Sender<Result<(), error::ConnectPeer>>;
 
 /// Reconnect delays for one peer address, so that a connection that keeps
-/// failing is retried less and less often instead of every 10s forever.
+/// failing is retried less and less often instead of retrying at a fixed
+/// interval forever.
 #[derive(Debug, Default)]
 struct ReconnectBackoff {
     /// Reconnects in a row that did not stay up for [`Self::STABLE`]
