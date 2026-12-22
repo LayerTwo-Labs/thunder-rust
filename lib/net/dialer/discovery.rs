@@ -247,6 +247,17 @@ impl Dialer {
         Ok(())
     }
 
+    pub(in crate::net) fn on_peer_announced(
+        &mut self,
+        from_peer: CanonicalSocketAddr,
+        candidate: CanonicalSocketAddr,
+    ) -> Result<(), error::FatalError> {
+        let now = Instant::now();
+        let _inserted: usize =
+            self.add_untried_peers(from_peer, HashSet::from([candidate]), now)?;
+        Ok(())
+    }
+
     pub(in crate::net::dialer) fn handle_discovered_disconnect(
         &mut self,
         addr: CanonicalSocketAddr,
@@ -254,6 +265,7 @@ impl Dialer {
         disconnect_kind: DiscoveredDisconnectKind,
         now: Instant,
     ) -> Result<(), error::FatalError> {
+        let simultaneous_dial = self.net.take_simultaneous_dial(addr);
         let canonical_peer_addr = CanonicalPeerAddress::from(addr);
         if known_aliases.is_empty()
             && self.is_known_peer(&canonical_peer_addr)?
@@ -293,7 +305,23 @@ impl Dialer {
                     let () = self.forget_discovered_peer(addr)?;
                 }
                 DiscoveredDisconnectKind::Unverified => {
-                    let () = self.record_discovered_dial_failure(addr, now)?;
+                    if simultaneous_dial {
+                        let delay =
+                            self.discovery_pool.record_simultaneous_dial_retry(
+                                addr,
+                                now,
+                                &mut self.rng,
+                            );
+                        tracing::debug!(
+                            %addr,
+                            ?delay,
+                            "retrying simultaneous discovered dial after delay"
+                        );
+                        let () = self.schedule_discovered_retry(addr, delay);
+                    } else {
+                        let () =
+                            self.record_discovered_dial_failure(addr, now)?;
+                    }
                 }
                 DiscoveredDisconnectKind::Verified => {
                     let () = self.discovery_pool.record_cooldown(addr, now);

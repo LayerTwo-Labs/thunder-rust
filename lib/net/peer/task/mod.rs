@@ -52,7 +52,7 @@ const MAX_UNKNOWN_MAINCHAIN_TIP_HEARTBEATS: usize = 16;
 type PeerStateChanged = bool;
 
 #[derive(Debug)]
-enum InboundGetPeersState {
+enum GetPeersState {
     NotRequested,
     PendingInitialHeartbeat(SendStream),
     Served,
@@ -64,7 +64,7 @@ enum DirectionalTaskState {
     /// Inbound connection: may serve at most one `GetPeers` request once the
     /// peer's initial heartbeat has been accepted.
     Inbound {
-        get_peers: InboundGetPeersState,
+        get_peers: GetPeersState,
         pending_announce_listening: bool,
     },
     /// Outbound connection.
@@ -315,7 +315,7 @@ impl ConnectionTask {
         let peer_addr = connection.addr();
         let directional_state = match connection.inner.side() {
             quinn::Side::Server => DirectionalTaskState::Inbound {
-                get_peers: InboundGetPeersState::NotRequested,
+                get_peers: GetPeersState::NotRequested,
                 pending_announce_listening: false,
             },
             quinn::Side::Client => DirectionalTaskState::Outbound,

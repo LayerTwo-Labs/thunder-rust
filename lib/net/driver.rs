@@ -275,10 +275,8 @@ impl DriverState {
                 if !self.net.has_active_connection(key) {
                     return Ok(None);
                 }
-                let () = self.dialer.on_peers_discovered(
-                    key.addr,
-                    HashSet::from([announced_addr]),
-                )?;
+                let () =
+                    self.dialer.on_peer_announced(key.addr, announced_addr)?;
                 Ok(None)
             }
             peer::Info::Response(boxed) => {

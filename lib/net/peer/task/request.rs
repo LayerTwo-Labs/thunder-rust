@@ -18,8 +18,8 @@ use crate::{
             message::{self, GetPeersRequest, RequestMessage, ResponseMessage},
             request_queue,
             task::{
-                DirectionalTaskState, InboundGetPeersState,
-                MAX_PENDING_ANNOUNCEMENTS, TaskRunner, check_peer_version,
+                DirectionalTaskState, GetPeersState, MAX_PENDING_ANNOUNCEMENTS,
+                TaskRunner, check_peer_version,
             },
         },
         peer_exchange::select_peers,
@@ -208,24 +208,23 @@ impl TaskRunner {
         match &mut self.state.directional_state {
             DirectionalTaskState::Inbound { get_peers, .. } => {
                 match get_peers {
-                    InboundGetPeersState::NotRequested => {
+                    GetPeersState::NotRequested => {
                         if initial_heartbeat_accepted {
                             let _prev: ConnectionStage = self
                                 .stage
                                 .upgrade(ConnectionStage::PeerExchangeEnabled);
-                            *get_peers = InboundGetPeersState::Served;
+                            *get_peers = GetPeersState::Served;
                             let () = self.queue_peers_response(response_tx);
                             Ok(())
                         } else {
-                            *get_peers =
-                                InboundGetPeersState::PendingInitialHeartbeat(
-                                    response_tx,
-                                );
+                            *get_peers = GetPeersState::PendingInitialHeartbeat(
+                                response_tx,
+                            );
                             Ok(())
                         }
                     }
-                    InboundGetPeersState::PendingInitialHeartbeat(_)
-                    | InboundGetPeersState::Served => {
+                    GetPeersState::PendingInitialHeartbeat(_)
+                    | GetPeersState::Served => {
                         // Dropping response_tx closes the stream so the
                         // requester sees EOF.
                         tracing::debug!("ignoring unexpected GetPeers request");
@@ -234,8 +233,8 @@ impl TaskRunner {
                 }
             }
             DirectionalTaskState::Outbound => {
-                // Dropping response_tx closes the stream so the
-                // requester sees EOF.
+                // Dropping response_tx closes the stream so the requester sees
+                // EOF.
                 tracing::debug!("ignoring unexpected GetPeers request");
                 Ok(())
             }
@@ -320,13 +319,12 @@ impl TaskRunner {
                             .map_err(|_| Error::SendInfo)?;
                     }
                 }
-                match std::mem::replace(get_peers, InboundGetPeersState::Served)
-                {
-                    InboundGetPeersState::PendingInitialHeartbeat(
-                        response_tx,
-                    ) => Some(response_tx),
-                    state @ (InboundGetPeersState::NotRequested
-                    | InboundGetPeersState::Served) => {
+                match std::mem::replace(get_peers, GetPeersState::Served) {
+                    GetPeersState::PendingInitialHeartbeat(response_tx) => {
+                        Some(response_tx)
+                    }
+                    state @ (GetPeersState::NotRequested
+                    | GetPeersState::Served) => {
                         *get_peers = state;
                         None
                     }

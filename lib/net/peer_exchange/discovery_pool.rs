@@ -24,6 +24,8 @@ struct UntriedPeer {
 struct CooldownEntry {
     failed_attempts: u8,
     last_attempt: Instant,
+    retry_attempts: u8,
+    retry_delay: Option<Duration>,
 }
 
 /// Bounded cooldown map with exponential backoff for recently attempted peer
@@ -38,6 +40,9 @@ impl AttemptCooldown {
     const BASE_DURATION: Duration = Duration::from_secs(5 * 60);
     const MAX_BACKOFF_EXP: u32 = 6;
     const MAX_ENTRIES: usize = 1024;
+    const MAX_SIMULTANEOUS_RETRY_BACKOFF_EXP: u32 = 5;
+    const SIMULTANEOUS_RETRY_BASE_MS: u64 = 100;
+    const SIMULTANEOUS_RETRY_JITTER_RATIO: f64 = 0.5;
 
     const fn cooldown_duration(failed_attempts: u8) -> Duration {
         let exp = failed_attempts.saturating_sub(1);
@@ -49,10 +54,46 @@ impl AttemptCooldown {
         Self::BASE_DURATION.saturating_mul(1u32 << shift)
     }
 
+    fn entry_duration(entry: &CooldownEntry) -> Duration {
+        entry
+            .retry_delay
+            .unwrap_or_else(|| Self::cooldown_duration(entry.failed_attempts))
+    }
+
+    fn simultaneous_retry_delay<R>(attempts: u8, rng: &mut R) -> Duration
+    where
+        R: rand::CryptoRng,
+    {
+        let exp = attempts
+            .saturating_sub(1)
+            .min(Self::MAX_SIMULTANEOUS_RETRY_BACKOFF_EXP as u8)
+            as u32;
+        let base_ms =
+            Self::SIMULTANEOUS_RETRY_BASE_MS.saturating_mul(1u64 << exp);
+        let jitter_ratio = rng.random_range(
+            -Self::SIMULTANEOUS_RETRY_JITTER_RATIO
+                ..=Self::SIMULTANEOUS_RETRY_JITTER_RATIO,
+        );
+        Duration::from_millis(base_ms).mul_f64(1.0 + jitter_ratio)
+    }
+
+    fn take_entry(
+        &mut self,
+        addr: CanonicalSocketAddr,
+        now: Instant,
+    ) -> CooldownEntry {
+        self.attempts.remove(&addr).unwrap_or(CooldownEntry {
+            failed_attempts: 0,
+            last_attempt: now,
+            retry_attempts: 0,
+            retry_delay: None,
+        })
+    }
+
     fn prune_expired(&mut self, now: Instant) {
         self.attempts.retain(|_, entry| {
             now.saturating_duration_since(entry.last_attempt)
-                < Self::cooldown_duration(entry.failed_attempts)
+                < Self::entry_duration(entry)
         });
     }
 
@@ -68,16 +109,23 @@ impl AttemptCooldown {
     fn is_active(&self, addr: CanonicalSocketAddr, now: Instant) -> bool {
         self.attempts.get(&addr).is_some_and(|entry| {
             now.saturating_duration_since(entry.last_attempt)
-                < Self::cooldown_duration(entry.failed_attempts)
+                < Self::entry_duration(entry)
         })
     }
 
     fn record_attempt(&mut self, addr: CanonicalSocketAddr, now: Instant) {
-        let mut entry = self.attempts.remove(&addr).unwrap_or(CooldownEntry {
-            failed_attempts: 0,
-            last_attempt: now,
-        });
+        let mut entry = self.take_entry(addr, now);
         entry.last_attempt = now;
+        entry.retry_delay = None;
+        let _prev = self.attempts.insert(addr, entry);
+        let () = self.enforce_capacity(now);
+    }
+
+    fn record_cooldown(&mut self, addr: CanonicalSocketAddr, now: Instant) {
+        let mut entry = self.take_entry(addr, now);
+        entry.last_attempt = now;
+        entry.retry_attempts = 0;
+        entry.retry_delay = None;
         let _prev = self.attempts.insert(addr, entry);
         let () = self.enforce_capacity(now);
     }
@@ -87,16 +135,34 @@ impl AttemptCooldown {
         addr: CanonicalSocketAddr,
         now: Instant,
     ) -> u8 {
-        let mut entry = self.attempts.remove(&addr).unwrap_or(CooldownEntry {
-            failed_attempts: 0,
-            last_attempt: now,
-        });
+        let mut entry = self.take_entry(addr, now);
         entry.last_attempt = now;
         entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+        entry.retry_attempts = 0;
+        entry.retry_delay = None;
         let failed_attempts = entry.failed_attempts;
         let _prev = self.attempts.insert(addr, entry);
         let () = self.enforce_capacity(now);
         failed_attempts
+    }
+
+    fn record_simultaneous_retry<R>(
+        &mut self,
+        addr: CanonicalSocketAddr,
+        now: Instant,
+        rng: &mut R,
+    ) -> Duration
+    where
+        R: rand::CryptoRng,
+    {
+        let mut entry = self.take_entry(addr, now);
+        entry.last_attempt = now;
+        entry.retry_attempts = entry.retry_attempts.saturating_add(1);
+        let delay = Self::simultaneous_retry_delay(entry.retry_attempts, rng);
+        entry.retry_delay = Some(delay);
+        let _prev = self.attempts.insert(addr, entry);
+        let () = self.enforce_capacity(now);
+        delay
     }
 
     fn clear(&mut self, addr: CanonicalSocketAddr) {
@@ -190,6 +256,29 @@ impl DiscoveryPool {
         self.cooldown.is_active(addr, now)
     }
 
+    pub(in crate::net) fn has_dial_attempt(
+        &self,
+        addr: CanonicalSocketAddr,
+    ) -> bool {
+        self.untried
+            .get(&addr)
+            .is_some_and(|entry| entry.attempts > 0)
+    }
+
+    /// Record a short, randomized, exponentially-backed-off retry for a
+    /// simultaneous-dial collision without discarding prior failure history.
+    pub(in crate::net) fn record_simultaneous_dial_retry<R>(
+        &mut self,
+        addr: CanonicalSocketAddr,
+        now: Instant,
+        rng: &mut R,
+    ) -> Duration
+    where
+        R: rand::CryptoRng,
+    {
+        self.cooldown.record_simultaneous_retry(addr, now, rng)
+    }
+
     /// Record a cooldown timestamp for `addr` without incrementing untried
     /// attempt counts or removing `addr` from the untried pool.
     pub(in crate::net) fn record_cooldown(
@@ -197,7 +286,7 @@ impl DiscoveryPool {
         addr: CanonicalSocketAddr,
         now: Instant,
     ) {
-        self.cooldown.record_attempt(addr, now);
+        let () = self.cooldown.record_cooldown(addr, now);
     }
 
     /// Record a dial attempt for `addr`. Untried addresses remain in the pool
@@ -208,7 +297,7 @@ impl DiscoveryPool {
         addr: CanonicalSocketAddr,
         now: Instant,
     ) {
-        self.cooldown.record_attempt(addr, now);
+        let () = self.cooldown.record_attempt(addr, now);
         let evict = match self.untried.get_mut(&addr) {
             Some(entry) => {
                 entry.attempts = entry.attempts.saturating_add(1);

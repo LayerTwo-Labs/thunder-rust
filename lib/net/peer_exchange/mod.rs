@@ -226,6 +226,23 @@ impl Dialer {
         Ok(())
     }
 
+    fn record_verified_reachable(
+        &mut self,
+        addr: CanonicalSocketAddr,
+    ) -> Result<(), error::FatalError> {
+        let () = self.discovery_pool.mark_verified_reachable(addr);
+        if let Some(last_success_at) = UnixTimestampSecs::now() {
+            let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
+            let () = self.verified_reachable_peers.put(
+                &mut rwtxn,
+                addr,
+                last_success_at,
+            )?;
+            rwtxn.commit().map_err(RwTxnError::from)?;
+        }
+        Ok(())
+    }
+
     /// Forward `addr` to a bounded random subset (`ANNOUNCEMENT_FANOUT`) of
     /// active peers with an accepted initial heartbeat that support peer
     /// exchange.
@@ -272,7 +289,7 @@ impl Dialer {
         &mut self,
         key: ConnectionKey,
     ) -> Result<(), error::FatalError> {
-        let is_discovered = {
+        let outbound_discovered = {
             let active_peers_read = self.net.active_peers.read();
             let Some(handle) = active_peers_read.get(&key.addr) else {
                 return Ok(());
@@ -281,23 +298,27 @@ impl Dialer {
                 return Ok(());
             }
             match &handle.direction {
-                ConnectionDirection::Inbound => return Ok(()),
+                ConnectionDirection::Inbound => None,
                 ConnectionDirection::Outbound { source } => match source {
-                    DialSource::Discovered => true,
-                    DialSource::Known(_) => false,
+                    DialSource::Discovered => Some(true),
+                    DialSource::Known(_) => Some(false),
                 },
             }
         };
-        let () = self.discovery_pool.mark_verified_reachable(key.addr);
-        if is_discovered && let Some(last_success_at) = UnixTimestampSecs::now()
-        {
-            let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
-            let () = self.verified_reachable_peers.put(
-                &mut rwtxn,
-                key.addr,
-                last_success_at,
-            )?;
-            rwtxn.commit().map_err(RwTxnError::from)?;
+        let is_discovered = match outbound_discovered {
+            Some(is_discovered) => is_discovered,
+            None => {
+                if !self.discovery_pool.has_dial_attempt(key.addr) {
+                    return Ok(());
+                }
+                true
+            }
+        };
+        let _: bool = self.net.take_simultaneous_dial(key.addr);
+        if is_discovered {
+            let () = self.record_verified_reachable(key.addr)?;
+        } else {
+            let () = self.discovery_pool.mark_verified_reachable(key.addr);
         }
         let () = self.announce_peer(key.addr);
         Ok(())
@@ -355,12 +376,11 @@ impl Dialer {
         if valid.is_empty() {
             return Ok(0);
         }
-        let discovery_pool = &mut self.discovery_pool;
         let mut inserted = 0;
-        for addr in valid {
-            if discovery_pool.insert_untried(
+        for exchangeable in valid {
+            if self.discovery_pool.insert_untried(
                 from_peer,
-                addr,
+                exchangeable,
                 now,
                 &mut self.rng,
             ) {

@@ -248,6 +248,7 @@ pub struct Net {
     rng: Arc<Mutex<ChaCha20Rng>>,
     pub(in crate::net) server: Endpoint,
     server_cert_der: Arc<[u8]>,
+    simultaneous_dial_addrs: Arc<RwLock<HashSet<CanonicalSocketAddr>>>,
     state: State,
 }
 
@@ -285,6 +286,13 @@ impl Net {
             addr,
             peer_connection_handle,
         )
+    }
+
+    pub(in crate::net) fn take_simultaneous_dial(
+        &self,
+        addr: CanonicalSocketAddr,
+    ) -> bool {
+        self.simultaneous_dial_addrs.write().remove(&addr)
     }
 
     pub(in crate::net) fn has_active_connection(
@@ -795,6 +803,7 @@ impl Net {
             rng: Arc::new(Mutex::new(ChaCha20Rng::from_rng(rng))),
             server,
             server_cert_der,
+            simultaneous_dial_addrs: Default::default(),
             state,
         };
         let driver = Driver::new(
@@ -849,7 +858,17 @@ impl Net {
         let addr = connection.addr();
 
         tracing::trace!(%addr, "accepted incoming connection");
-        if self.active_peers.read().contains_key(&addr) {
+        let duplicate = {
+            let active_peers = self.active_peers.read();
+            active_peers.get(&addr).map(|existing| {
+                existing.is_discovered_outbound()
+                    && !existing.initial_heartbeat_accepted()
+            })
+        };
+        if let Some(simultaneous_dial) = duplicate {
+            if simultaneous_dial {
+                let _: bool = self.simultaneous_dial_addrs.write().insert(addr);
+            }
             tracing::info!(
                 %addr, "incoming connection: already peered, refusing duplicate",
             );

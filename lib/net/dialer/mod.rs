@@ -129,6 +129,7 @@ enum PendingResolution {
 pub(in crate::net) enum DialerEvent {
     DialResolved(DialResolution),
     Refill,
+    RetryDiscovered(CanonicalSocketAddr),
     TaskError(tokio::task::JoinError),
 }
 
@@ -142,6 +143,7 @@ pub(in crate::net) struct Dialer {
     pending: HashMap<CanonicalPeerAddress, PendingDial>,
     pending_spawner: join_set::Spawner<DialResolution>,
     reconnect_backoff: HashMap<CanonicalPeerAddress, ReconnectBackoff>,
+    retry_spawner: join_set::Spawner<CanonicalSocketAddr>,
     pub(in crate::net) rng: ChaCha20Rng,
     pub(in crate::net) verified_reachable_peers: VerifiedReachablePeers,
 }
@@ -163,14 +165,23 @@ impl Dialer {
             Err(err) if err.is_cancelled() => None,
             Err(err) => Some(DialerEvent::TaskError(err)),
         });
+        let (retry_spawner, retry_rx) = join_set::new();
+        let retry_stream = retry_rx.filter_map(async |res| match res {
+            Ok(addr) => Some(DialerEvent::RetryDiscovered(addr)),
+            Err(err) if err.is_cancelled() => None,
+            Err(err) => Some(DialerEvent::TaskError(err)),
+        });
         let refill_stream = {
             let mut ticker = interval(Self::OUTBOUND_REFILL_INTERVAL);
             ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
             IntervalStream::new(ticker).map(|_| DialerEvent::Refill)
         };
-        let stream =
-            stream::select_all([pending_stream.boxed(), refill_stream.boxed()])
-                .boxed();
+        let stream = stream::select_all([
+            pending_stream.boxed(),
+            refill_stream.boxed(),
+            retry_stream.boxed(),
+        ])
+        .boxed();
         let dialer = Self {
             connect_attempts: HashMap::new(),
             connect_results: HashMap::new(),
@@ -181,6 +192,7 @@ impl Dialer {
             pending: HashMap::new(),
             pending_spawner,
             reconnect_backoff: HashMap::new(),
+            retry_spawner,
             rng,
             verified_reachable_peers,
         };
@@ -406,10 +418,26 @@ impl Dialer {
                 let () = self.pump_known_dials()?;
                 self.refill_outbound_slots(now)
             }
+            DialerEvent::RetryDiscovered(addr) => {
+                tracing::trace!(%addr, "retrying discovered dial");
+                self.refill_outbound_slots(now)
+            }
             DialerEvent::TaskError(err) => {
                 Err(error::FatalError::DialTask(err))
             }
         }
+    }
+
+    pub(in crate::net::dialer) fn schedule_discovered_retry(
+        &mut self,
+        addr: CanonicalSocketAddr,
+        delay: Duration,
+    ) {
+        let _abort_handle: Option<AbortHandle> =
+            self.retry_spawner.spawn(async move {
+                tokio::time::sleep(delay).await;
+                addr
+            });
     }
 
     pub(in crate::net) fn on_peer_connected(&mut self, key: ConnectionKey) {
