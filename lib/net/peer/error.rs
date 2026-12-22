@@ -4,7 +4,7 @@ use crate::net::peer::PeerStateId;
 
 /// Errors that are potentially recoverable by reconnecting.
 /// Does not imply anything regarding error fatality.
-pub(crate) trait Recoverable {
+pub(in crate::net) trait Recoverable {
     fn may_reconnect(&self) -> bool;
 }
 

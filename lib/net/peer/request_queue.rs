@@ -1,17 +1,21 @@
 //! Request queue that handles rate limiting and deduplication
 
-use std::{collections::HashSet, num::NonZeroU32, sync::Arc};
+use std::{collections::HashSet, num::NonZeroU32, sync::Arc, time::Instant};
 
 use futures::{Stream, StreamExt, channel::mpsc, stream};
 use governor::{DefaultDirectRateLimiter, Quota};
 use parking_lot::Mutex;
 
 use crate::{
-    net::peer::{
-        Connection, PeerResponseItem,
-        channel_pool::{self, ChannelPool},
-        error,
-        message::{Heartbeat, Request},
+    net::{
+        CanonicalSocketAddr,
+        peer::{
+            Connection, PeerResponseItem,
+            channel_pool::{self, ChannelPool},
+            error,
+            message::{Heartbeat, Request},
+        },
+        peer_exchange::AnnouncementRateLimiter,
     },
     types::{Hash, hash},
 };
@@ -22,9 +26,12 @@ const REQUEST_QUOTA: Quota =
 /// The rate limiter token cost for a request
 const fn request_cost(req: &Request) -> NonZeroU32 {
     match req {
-        Request::GetBlock { .. } => NonZeroU32::new(1000).unwrap(),
-        Request::GetHeaders { .. } => NonZeroU32::new(10_000).unwrap(),
-        Request::PushTransaction { .. } => NonZeroU32::new(10).unwrap(),
+        Request::AnnounceListening
+        | Request::AnnouncePeer(_)
+        | Request::GetBlock(_)
+        | Request::GetPeers(_) => NonZeroU32::new(1000).unwrap(),
+        Request::GetHeaders(_) => NonZeroU32::new(10_000).unwrap(),
+        Request::PushTransaction(_) => NonZeroU32::new(10).unwrap(),
     }
 }
 
@@ -131,10 +138,11 @@ impl ErrorRx {
 
 #[derive(Clone)]
 pub struct Sender {
+    announcement_limiter: Arc<Mutex<AnnouncementRateLimiter>>,
     heartbeat_tx: mpsc::UnboundedSender<Heartbeat>,
-    request_tx: mpsc::UnboundedSender<Request>,
     /// Used to deduplicate requests
     request_hashes: Arc<Mutex<HashSet<Hash>>>,
+    request_tx: mpsc::UnboundedSender<Request>,
 }
 
 impl Sender {
@@ -147,23 +155,40 @@ impl Sender {
             .map_err(|_| error::request_queue::SendHeartbeat)
     }
 
-    /// Returns `Ok(true)` if the request was sent. Requests may be ignored if they
-    /// are duplicates of messages that have already been sent.
+    /// Returns `Ok(true)` if the request was sent. Requests may be ignored if
+    /// they are duplicates of messages that have already been sent or exceed
+    /// the peer announcement rate limit.
     /// Returns `Ok(false)` if the request was ignored.
     pub fn send_request(
         &self,
         request: Request,
     ) -> Result<bool, error::request_queue::SendRequest> {
-        let request_hash = hash(&request);
-        if self.request_hashes.lock().insert(request_hash) {
-            let () = self
-                .request_tx
-                .unbounded_send(request)
-                .map_err(|_| error::request_queue::SendRequest)?;
-            Ok(true)
-        } else {
-            Ok(false)
+        match &request {
+            Request::AnnouncePeer(addr) => {
+                if !self
+                    .announcement_limiter
+                    .lock()
+                    .try_allow(CanonicalSocketAddr::new(*addr), Instant::now())
+                {
+                    return Ok(false);
+                }
+            }
+            Request::AnnounceListening
+            | Request::GetBlock(_)
+            | Request::GetHeaders(_)
+            | Request::GetPeers(_)
+            | Request::PushTransaction(_) => {
+                let request_hash = hash(&request);
+                if !self.request_hashes.lock().insert(request_hash) {
+                    return Ok(false);
+                }
+            }
         }
+        let () = self
+            .request_tx
+            .unbounded_send(request)
+            .map_err(|_| error::request_queue::SendRequest)?;
+        Ok(true)
     }
 }
 
@@ -171,9 +196,12 @@ pub fn new() -> (Sender, ErrorRx) {
     let (heartbeat_tx, heartbeat_rx) = mpsc::unbounded();
     let (request_tx, request_rx) = mpsc::unbounded();
     let sender = Sender {
+        announcement_limiter: Arc::new(Mutex::new(
+            AnnouncementRateLimiter::default(),
+        )),
         heartbeat_tx,
-        request_tx,
         request_hashes: Arc::new(Mutex::new(HashSet::new())),
+        request_tx,
     };
     let rate_limiter = DefaultDirectRateLimiter::direct(REQUEST_QUOTA);
     let error_rx = ErrorRx {

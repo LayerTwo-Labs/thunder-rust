@@ -1,6 +1,6 @@
 //! P2P message types
 
-use std::{collections::HashSet, num::NonZeroUsize};
+use std::{collections::HashSet, net::SocketAddr, num::NonZeroUsize};
 
 use borsh::BorshSerialize;
 use serde::{Deserialize, Serialize};
@@ -112,6 +112,30 @@ impl GetHeadersRequest {
     }
 }
 
+/// Request a sample of peer addresses.
+#[derive(BorshSerialize, Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct GetPeersRequest;
+
+impl GetPeersRequest {
+    pub const MAX_ADDRS_PER_RESPONSE: usize = 16;
+
+    pub const fn read_response_limit(&self) -> NonZeroUsize {
+        const BINCODE_VARIANT_TAG_BYTES: usize = 4;
+        const BINCODE_SEQ_LEN_BYTES: usize = 8;
+        const SOCKET_ADDR_VARIANT_TAG_BYTES: usize = 4;
+        const IPV6_ADDR_BYTES: usize = 16;
+        const PORT_BYTES: usize = 2;
+        const MAX_SOCKET_ADDR_BYTES: usize =
+            SOCKET_ADDR_VARIANT_TAG_BYTES + IPV6_ADDR_BYTES + PORT_BYTES;
+        NonZeroUsize::new(
+            BINCODE_VARIANT_TAG_BYTES
+                + BINCODE_SEQ_LEN_BYTES
+                + Self::MAX_ADDRS_PER_RESPONSE * MAX_SOCKET_ADDR_BYTES,
+        )
+        .unwrap()
+    }
+}
+
 #[derive(BorshSerialize, Clone, Debug, Deserialize, Serialize)]
 pub struct PushTransactionRequest {
     pub transaction: AuthorizedTransaction,
@@ -127,19 +151,25 @@ impl PushTransactionRequest {
 
 #[derive(BorshSerialize, Clone, Debug)]
 pub enum Request {
+    /// Inform a peer that this node is listening on the address it dialed from.
+    /// No response is expected.
+    AnnounceListening,
+    AnnouncePeer(SocketAddr),
     GetBlock(GetBlockRequest),
     GetHeaders(GetHeadersRequest),
+    GetPeers(GetPeersRequest),
     PushTransaction(PushTransactionRequest),
 }
 
 impl Request {
-    /// Limit bytes to read in a response to a request
-    pub const fn read_response_limit(&self) -> NonZeroUsize {
-        // TODO: Add constant for discriminant
+    /// Limit bytes to read, or `None` for one-way messages.
+    pub const fn read_response_limit(&self) -> Option<NonZeroUsize> {
         match self {
-            Self::GetBlock(request) => request.read_response_limit(),
-            Self::GetHeaders(request) => request.read_response_limit(),
-            Self::PushTransaction(request) => request.read_response_limit(),
+            Self::AnnounceListening | Self::AnnouncePeer(_) => None,
+            Self::GetBlock(req) => Some(req.read_response_limit()),
+            Self::GetHeaders(req) => Some(req.read_response_limit()),
+            Self::GetPeers(req) => Some(req.read_response_limit()),
+            Self::PushTransaction(req) => Some(req.read_response_limit()),
         }
     }
 }
@@ -153,6 +183,12 @@ impl From<GetBlockRequest> for Request {
 impl From<GetHeadersRequest> for Request {
     fn from(request: GetHeadersRequest) -> Self {
         Self::GetHeaders(request)
+    }
+}
+
+impl From<GetPeersRequest> for Request {
+    fn from(request: GetPeersRequest) -> Self {
+        Self::GetPeers(request)
     }
 }
 
@@ -172,10 +208,9 @@ impl RequestMessageRef<'_> {
     /// Limit bytes to read in a response to a request.
     /// Returns `None` if no response is expected
     pub fn read_response_limit(&self) -> Option<NonZeroUsize> {
-        // TODO: Add constant for discriminant
         match self {
             Self::Heartbeat(_) => None,
-            Self::Request(request) => Some(request.read_response_limit()),
+            Self::Request(request) => request.read_response_limit(),
         }
     }
 }
@@ -197,12 +232,16 @@ impl<'a> Serialize for RequestMessageRef<'a> {
     where
         S: serde::Serializer,
     {
+        // Append new wire variants to preserve the bincode discriminants.
         #[derive(Serialize)]
         enum Repr<'b> {
             Heartbeat(&'b Heartbeat),
             GetBlock(&'b GetBlockRequest),
             GetHeaders(&'b GetHeadersRequest),
             PushTransaction(&'b PushTransactionRequest),
+            AnnounceListening,
+            AnnouncePeer(&'b SocketAddr),
+            GetPeers(&'b GetPeersRequest),
         }
 
         let repr = match self {
@@ -210,8 +249,11 @@ impl<'a> Serialize for RequestMessageRef<'a> {
                 Repr::Heartbeat(heartbeat)
             }
             RequestMessageRef::Request(request) => match request {
+                Request::AnnounceListening => Repr::AnnounceListening,
+                Request::AnnouncePeer(addr) => Repr::AnnouncePeer(addr),
                 Request::GetBlock(request) => Repr::GetBlock(request),
                 Request::GetHeaders(request) => Repr::GetHeaders(request),
+                Request::GetPeers(request) => Repr::GetPeers(request),
                 Request::PushTransaction(request) => {
                     Repr::PushTransaction(request)
                 }
@@ -226,6 +268,7 @@ impl<'a> Serialize for RequestMessageRef<'a> {
 #[transitive(
     from(GetBlockRequest, Request),
     from(GetHeadersRequest, Request),
+    from(GetPeersRequest, Request),
     from(PushTransactionRequest, Request)
 )]
 pub enum RequestMessage {
@@ -267,23 +310,76 @@ impl<'de> Deserialize<'de> for RequestMessage {
     where
         D: serde::Deserializer<'de>,
     {
+        // Append new wire variants to preserve the bincode discriminants.
         #[derive(Deserialize)]
         enum Repr {
             Heartbeat(Heartbeat),
             GetBlock(GetBlockRequest),
             GetHeaders(GetHeadersRequest),
             PushTransaction(PushTransactionRequest),
+            AnnounceListening,
+            AnnouncePeer(SocketAddr),
+            GetPeers(GetPeersRequest),
         }
         let res = match Repr::deserialize(deserializer)? {
-            Repr::Heartbeat(heartbeat) => heartbeat.into(),
+            Repr::AnnounceListening => Request::AnnounceListening.into(),
+            Repr::AnnouncePeer(addr) => Request::AnnouncePeer(addr).into(),
             Repr::GetBlock(request) => request.into(),
             Repr::GetHeaders(request) => request.into(),
+            Repr::GetPeers(request) => request.into(),
+            Repr::Heartbeat(heartbeat) => heartbeat.into(),
             Repr::PushTransaction(request) => request.into(),
         };
         Ok(res)
     }
 }
 
+// More IPv4 sockets than IPv6 sockets fit in the same byte budget.
+fn deserialize_peers<'de, D>(
+    deserializer: D,
+) -> Result<Vec<SocketAddr>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct PeersVisitor;
+
+    impl<'de> serde::de::Visitor<'de> for PeersVisitor {
+        type Value = Vec<SocketAddr>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            write!(
+                f,
+                "at most {} peer addresses",
+                GetPeersRequest::MAX_ADDRS_PER_RESPONSE
+            )
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let capacity = seq
+                .size_hint()
+                .unwrap_or(0)
+                .min(GetPeersRequest::MAX_ADDRS_PER_RESPONSE);
+            let mut peers = Vec::with_capacity(capacity);
+            while let Some(addr) = seq.next_element()? {
+                if peers.len() == GetPeersRequest::MAX_ADDRS_PER_RESPONSE {
+                    return Err(serde::de::Error::invalid_length(
+                        peers.len() + 1,
+                        &self,
+                    ));
+                }
+                peers.push(addr);
+            }
+            Ok(peers)
+        }
+    }
+
+    deserializer.deserialize_seq(PeersVisitor)
+}
+
+// Append new wire variants to preserve the bincode discriminants.
 #[derive(educe::Educe, Serialize, Deserialize)]
 #[educe(Debug)]
 pub enum ResponseMessage {
@@ -298,6 +394,7 @@ pub enum ResponseMessage {
     },
     TransactionAccepted(Txid),
     TransactionRejected(Txid),
+    Peers(#[serde(deserialize_with = "deserialize_peers")] Vec<SocketAddr>),
 }
 
 impl ResponseMessage {

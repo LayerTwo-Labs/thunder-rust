@@ -1,19 +1,27 @@
 //! Handle peer responses
 
-use std::{collections::HashSet, net::SocketAddr};
+use std::collections::HashSet;
 
 use fallible_iterator::{FallibleIterator, IteratorExt};
 use futures::channel::mpsc::UnboundedSender;
 use sneed::{EnvError, RoTxn, RwTxnError};
 
 use crate::{
-    net::{PeerConnectionMessage, PeerRequest, PeerResponse, peer_message},
+    net::{ConnectionKey, PeerConnectionMessage, peer_message},
     node::{
         error::net_task::Error,
         net_task::{DescendantTips, NetTaskContext, NewTipReadyMessage},
     },
     types::{Block, BmmResult, Header, Tip},
 };
+
+fn disconnect_invalid_responder(
+    ctxt: &NetTaskContext,
+    key: ConnectionKey,
+) -> Result<(), Error> {
+    let () = ctxt.net.disconnect_invalid_peer(key);
+    Ok(())
+}
 
 fn notify_descendant_tip_sources(
     ctxt: &NetTaskContext,
@@ -22,7 +30,7 @@ fn notify_descendant_tip_sources(
     new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
     tip: Option<Tip>,
     descendant_tip: Tip,
-    sources: HashSet<SocketAddr>,
+    sources: HashSet<ConnectionKey>,
 ) -> Result<(), Error> {
     let common_ancestor_height = if let Some(tip) = tip
         && let Some(common_ancestor) = ctxt.archive.last_common_ancestor(
@@ -82,10 +90,10 @@ fn notify_descendant_tip_sources(
                 new_tip = ?next_tip,
                 "sending new tip ready to sources"
             );
-            for addr in sources {
-                tracing::trace!(%addr, new_tip = ?next_tip, "sending new tip ready");
+            for key in sources {
+                tracing::trace!(%key, new_tip = ?next_tip, "sending new tip ready");
                 let () = new_tip_ready_tx
-                    .unbounded_send((next_tip, Some(addr), None))
+                    .unbounded_send((next_tip, Some(key), None))
                     .map_err(|err| {
                         Error::SendNewTipReady(err.into_send_error())
                     })?;
@@ -100,7 +108,7 @@ fn notify_new_tips_after_block(
     rotxn: &RoTxn,
     descendant_tips: &mut DescendantTips,
     new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
-    addr: SocketAddr,
+    key: ConnectionKey,
     block: &Block,
     descendant_tip: Tip,
 ) -> Result<(), Error> {
@@ -148,12 +156,12 @@ fn notify_new_tips_after_block(
     if block.header.prev_side_hash == tip.map(|tip| tip.block_hash) {
         tracing::trace!(
             ?block_tip,
-            %addr,
+            %key,
             "sending new tip ready, originating from peer"
         );
 
         let () = new_tip_ready_tx
-            .unbounded_send((block_tip, Some(addr), None))
+            .unbounded_send((block_tip, Some(key), None))
             .map_err(|err| Error::SendNewTipReady(err.into_send_error()))?;
     }
     let Some(block_descendant_tips) = descendant_tips.remove(&block_hash)
@@ -174,13 +182,12 @@ fn notify_new_tips_after_block(
     Ok(())
 }
 
-fn handle_block_response(
+pub(in crate::node::net_task) fn handle_block(
     ctxt: &NetTaskContext,
     descendant_tips: &mut DescendantTips,
     new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
-    addr: SocketAddr,
+    key: ConnectionKey,
     req: peer_message::GetBlockRequest,
-    resp: &PeerResponse,
     block: &Block,
 ) -> Result<(), Error> {
     let block_hash = req.block_hash;
@@ -190,13 +197,12 @@ fn handle_block_response(
     if block.header.hash() != block_hash {
         // Invalid response
         tracing::warn!(
-            %addr,
+            %key,
             ?req,
-            ?resp,
+            ?block,
             "Invalid response from peer; unexpected block hash"
         );
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        return disconnect_invalid_responder(ctxt, key);
     }
     {
         let mut rwtxn = ctxt.env.write_txn().map_err(EnvError::from)?;
@@ -226,10 +232,10 @@ fn handle_block_response(
                 .or_default()
                 .entry(descendant_tip)
                 .or_default()
-                .insert(addr);
+                .insert(key);
         } else {
             let message = PeerConnectionMessage::BodiesAvailable(peer_state_id);
-            let _: bool = ctxt.net.push_internal_message(message, addr);
+            let _: bool = ctxt.net.push_internal_message(message, key);
         }
     }
     notify_new_tips_after_block(
@@ -237,7 +243,7 @@ fn handle_block_response(
         &rotxn,
         descendant_tips,
         new_tip_ready_tx,
-        addr,
+        key,
         block,
         descendant_tip,
     )
@@ -264,9 +270,9 @@ fn store_headers(
     Ok(())
 }
 
-fn handle_headers_response(
+pub(in crate::node::net_task) fn handle_headers(
     ctxt: &NetTaskContext,
-    addr: SocketAddr,
+    key: ConnectionKey,
     req: peer_message::GetHeadersRequest,
     headers: Vec<Header>,
 ) -> Result<(), Error> {
@@ -275,15 +281,13 @@ fn handle_headers_response(
     let peer_state_id = req.peer_state_id.unwrap();
     // check that the end header is as requested
     let Some(end_header) = headers.last() else {
-        tracing::warn!(%addr, ?req, "Invalid response from peer; missing end header");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        tracing::warn!(%key, ?req, "Invalid response from peer; missing end header");
+        return disconnect_invalid_responder(ctxt, key);
     };
     let end_header_hash = end_header.hash();
     if end_header_hash != end {
-        tracing::warn!(%addr, ?req, ?end_header,"Invalid response from peer; unexpected end header");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        tracing::warn!(%key, ?req, ?end_header,"Invalid response from peer; unexpected end header");
+        return disconnect_invalid_responder(ctxt, key);
     }
     // Must be at least one header due to previous check
     let start_hash = headers.first().unwrap().prev_side_hash;
@@ -291,9 +295,8 @@ fn handle_headers_response(
     if let Some(start_hash) = start_hash
         && !req.start.contains(&start_hash)
     {
-        tracing::warn!(%addr, ?req, %start_hash, "Invalid response from peer; invalid start hash");
-        let () = ctxt.net.remove_active_peer(addr);
-        return Ok(());
+        tracing::warn!(%key, ?req, %start_hash, "Invalid response from peer; invalid start hash");
+        return disconnect_invalid_responder(ctxt, key);
     }
     // check that the end header height is as expected
     {
@@ -308,9 +311,8 @@ fn handle_headers_response(
             None => headers.len() as u32 - 1,
         };
         if end_height != height {
-            tracing::warn!(%addr, ?req, ?start_hash, "Invalid response from peer; invalid end height");
-            let () = ctxt.net.remove_active_peer(addr);
-            return Ok(());
+            tracing::warn!(%key, ?req, ?start_hash, "Invalid response from peer; invalid end height");
+            return disconnect_invalid_responder(ctxt, key);
         }
     }
     // check that headers are sequential based on prev_side_hash,
@@ -320,14 +322,12 @@ fn handle_headers_response(
         let mut prev_side_hash = start_hash;
         for header in &headers {
             if header.prev_side_hash != prev_side_hash {
-                tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; non-sequential headers");
-                let () = ctxt.net.remove_active_peer(addr);
-                return Ok(());
+                tracing::warn!(%key, ?req, ?headers,"Invalid response from peer; non-sequential headers");
+                return disconnect_invalid_responder(ctxt, key);
             }
             if ctxt.archive.invalidated_block(&rotxn, &header.hash())? {
-                tracing::warn!(%addr, ?req, ?headers,"Invalid response from peer; invalidated block header");
-                let () = ctxt.net.remove_active_peer(addr);
-                return Ok(());
+                tracing::warn!(%key, ?req, ?headers,"Invalid response from peer; invalidated block header");
+                return disconnect_invalid_responder(ctxt, key);
             }
             prev_side_hash = Some(header.hash());
         }
@@ -335,90 +335,6 @@ fn handle_headers_response(
     let () = store_headers(ctxt, &headers)?;
     // Notify peer connection that headers are available
     let message = PeerConnectionMessage::Headers(peer_state_id);
-    let _: bool = ctxt.net.push_internal_message(message, addr);
+    let _: bool = ctxt.net.push_internal_message(message, key);
     Ok(())
-}
-
-pub(in crate::node::net_task) fn handle(
-    ctxt: &NetTaskContext,
-    descendant_tips: &mut DescendantTips,
-    new_tip_ready_tx: &UnboundedSender<NewTipReadyMessage>,
-    addr: SocketAddr,
-    resp: PeerResponse,
-    req: PeerRequest,
-) -> Result<(), Error> {
-    tracing::debug!(?req, ?resp, "starting response handler");
-    match (req, resp) {
-        (
-            PeerRequest::GetBlock(
-                req @ peer_message::GetBlockRequest {
-                    descendant_tip: Some(_),
-                    peer_state_id: Some(_),
-                    ..
-                },
-            ),
-            ref resp @ PeerResponse::Block(ref block),
-        ) => handle_block_response(
-            ctxt,
-            descendant_tips,
-            new_tip_ready_tx,
-            addr,
-            req,
-            resp,
-            block,
-        ),
-        (
-            PeerRequest::GetBlock(peer_message::GetBlockRequest {
-                block_hash: req_block_hash,
-                descendant_tip: Some(_),
-                ancestor: _,
-                peer_state_id: Some(_),
-            }),
-            PeerResponse::NoBlock {
-                block_hash: resp_block_hash,
-            },
-        ) if req_block_hash == resp_block_hash => Ok(()),
-        (
-            PeerRequest::GetHeaders(
-                req @ peer_message::GetHeadersRequest {
-                    height: Some(_),
-                    peer_state_id: Some(_),
-                    ..
-                },
-            ),
-            PeerResponse::Headers(headers),
-        ) => handle_headers_response(ctxt, addr, req, headers),
-        (
-            PeerRequest::GetHeaders(peer_message::GetHeadersRequest {
-                start: _,
-                end,
-                height: _,
-                peer_state_id: _,
-            }),
-            PeerResponse::NoHeader { block_hash },
-        ) if end == block_hash => Ok(()),
-        (
-            PeerRequest::PushTransaction(
-                peer_message::PushTransactionRequest { transaction: _ },
-            ),
-            PeerResponse::TransactionAccepted(_),
-        ) => Ok(()),
-        (
-            PeerRequest::PushTransaction(
-                peer_message::PushTransactionRequest { transaction: _ },
-            ),
-            PeerResponse::TransactionRejected(_),
-        ) => Ok(()),
-        (
-            req @ (PeerRequest::GetBlock { .. }
-            | PeerRequest::GetHeaders { .. }
-            | PeerRequest::PushTransaction { .. }),
-            resp,
-        ) => {
-            // Invalid response
-            tracing::warn!(%addr, ?req, ?resp,"Invalid response from peer");
-            let () = ctxt.net.remove_active_peer(addr);
-            Ok(())
-        }
-    }
 }

@@ -512,12 +512,37 @@ impl App {
         &self,
         fee: Option<bitcoin::Amount>,
     ) -> Result<BlockTemplate, Error> {
+        let () = self
+            .node
+            .wait_until_initial_mainchain_sync_complete()
+            .await?;
         let prev_main_hash = self
             .node
             .with_cusf_mainchain(|cusf_mainchain| cusf_mainchain.clone())
             .get_chain_tip()
             .await?
             .block_hash;
+        let archive = self.node.archive();
+        let prev_main_hash_header_in_archive = {
+            let rotxn =
+                self.node.env().read_txn().map_err(node::Error::from)?;
+            archive
+                .try_get_main_header_info(&rotxn, prev_main_hash.as_ref())
+                .map_err(node::Error::from)?
+                .is_some()
+        };
+        if !prev_main_hash_header_in_archive {
+            // Request mainchain header info
+            if !self
+                .node
+                .request_mainchain_ancestor_infos(prev_main_hash)
+                .await?
+            {
+                return Err(Error::RequestMainchainAncestorInfos {
+                    block_hash: prev_main_hash,
+                });
+            }
+        }
         let tip_hash = self.node.try_get_best_hash()?;
         // If `prev_side_hash` is not the best tip to mine on, then mine an
         // empty block.
@@ -525,27 +550,6 @@ impl App {
         // mine on
         let prev_side_hash = if let Some(tip_hash) = tip_hash {
             let tip_header = self.node.get_header(tip_hash)?;
-            let archive = self.node.archive();
-            let prev_main_hash_header_in_archive = {
-                let rotxn =
-                    self.node.env().read_txn().map_err(node::Error::from)?;
-                archive
-                    .try_get_main_header_info(&rotxn, prev_main_hash.as_ref())
-                    .map_err(node::Error::from)?
-                    .is_some()
-            };
-            if !prev_main_hash_header_in_archive {
-                // Request mainchain header info
-                if !self
-                    .node
-                    .request_mainchain_ancestor_infos(prev_main_hash)
-                    .await?
-                {
-                    return Err(Error::RequestMainchainAncestorInfos {
-                        block_hash: prev_main_hash,
-                    });
-                }
-            }
             let rotxn =
                 self.node.env().read_txn().map_err(node::Error::from)?;
             let last_common_main_ancestor = archive

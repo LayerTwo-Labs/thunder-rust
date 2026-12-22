@@ -116,6 +116,39 @@ pub mod join_set {
     }
 }
 
+pub(crate) mod ro_lock {
+    //! Read-only shared handles to a [`parking_lot::RwLock`].
+
+    use std::sync::{Arc, Weak};
+
+    use parking_lot::{RwLock, RwLockReadGuard};
+
+    /// Read-only shared reference to a [`RwLock`].
+    #[repr(transparent)]
+    pub struct RoLock<T>(Arc<RwLock<T>>);
+
+    impl<T> RoLock<T> {
+        pub fn read(&self) -> RwLockReadGuard<'_, T> {
+            self.0.read()
+        }
+    }
+
+    /// Weak read-only reference to a [`RwLock`].
+    #[repr(transparent)]
+    pub struct WeakRoLock<T>(Weak<RwLock<T>>);
+
+    impl<T> WeakRoLock<T> {
+        pub fn new(lock: &Arc<RwLock<T>>) -> Self {
+            Self(Arc::downgrade(lock))
+        }
+
+        pub fn upgrade(&self) -> Option<RoLock<T>> {
+            self.0.upgrade().map(RoLock)
+        }
+    }
+}
+pub(crate) use ro_lock::WeakRoLock;
+
 /// Watchable types
 pub mod watchable {
     use futures::Stream;

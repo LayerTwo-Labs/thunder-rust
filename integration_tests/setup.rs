@@ -75,6 +75,8 @@ pub enum BmmError {
 pub enum SetupError {
     #[error("Failed to create thunder dir")]
     CreateThunderDir(#[source] std::io::Error),
+    #[error("Timed out waiting for mainchain sync")]
+    MainchainSyncTimeout,
     #[error(transparent)]
     ReservePort(#[from] reserve_port::Error),
     #[error(transparent)]
@@ -101,6 +103,76 @@ pub enum CreateWithdrawalError {
     RpcClient(#[from] jsonrpsee::core::ClientError),
 }
 
+async fn start_thunder_app_and_wait_for_mainchain_sync(
+    thunder_app: &ThunderApp,
+    rpc_port: u16,
+    res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
+) -> Result<(AbortOnDrop<()>, jsonrpsee::http_client::HttpClient), SetupError> {
+    let thunder_app_task = thunder_app
+        .spawn_command_with_args::<String, String, _, _, _>(
+            [],
+            [],
+            move |err| {
+                let _err: Result<(), _> = res_tx.unbounded_send(Err(err));
+            },
+        );
+    tracing::debug!("Started thunder");
+    let rpc_client = jsonrpsee::http_client::HttpClient::builder()
+        .build(format!("http://127.0.0.1:{rpc_port}"))?;
+    let mut last_err = None;
+    for _ in 0..100 {
+        match rpc_client.get_synced_mainchain_tip().await {
+            Ok(Some(_)) => return Ok((thunder_app_task, rpc_client)),
+            Ok(None) => {
+                last_err = None;
+                sleep(Duration::from_millis(200)).await;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    match last_err {
+        Some(err) => Err(err.into()),
+        None => Err(SetupError::MainchainSyncTimeout),
+    }
+}
+
+#[derive(Debug)]
+pub struct StoppedThunderNode {
+    deposit_address: thunder::types::Address,
+    reserved_ports: ReservedPorts,
+    thunder_app: ThunderApp,
+}
+
+impl StoppedThunderNode {
+    pub async fn start(
+        self,
+        res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
+    ) -> Result<PostSetup, SetupError> {
+        let Self {
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        } = self;
+        let (thunder_app_task, rpc_client) =
+            start_thunder_app_and_wait_for_mainchain_sync(
+                &thunder_app,
+                reserved_ports.rpc.port(),
+                res_tx,
+            )
+            .await?;
+        Ok(PostSetup {
+            _thunder_app_task: thunder_app_task,
+            rpc_client,
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct PostSetup {
     // MUST occur before temp dirs and reserved ports in order to ensure that processes are dropped
@@ -113,9 +185,29 @@ pub struct PostSetup {
     // MUST occur after tasks in order to ensure that tasks are dropped
     // before reserved ports are freed
     pub reserved_ports: ReservedPorts,
+    thunder_app: ThunderApp,
 }
 
 impl PostSetup {
+    /// Stop the Thunder process while keeping its data directory and reserved
+    /// ports so it can be started again.
+    pub async fn stop(self) -> StoppedThunderNode {
+        let Self {
+            _thunder_app_task,
+            rpc_client: _,
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        } = self;
+        let task = _thunder_app_task.into_inner();
+        task.abort();
+        let _join_res: Result<(), tokio::task::JoinError> = task.await;
+        StoppedThunderNode {
+            deposit_address,
+            reserved_ports,
+            thunder_app,
+        }
+    }
     /// BMM a block
     pub async fn bmm_single(
         &self,
@@ -207,17 +299,13 @@ impl Sidechain for PostSetup {
             network: Network::Regtest,
             rpc_port: reserved_ports.rpc.port(),
         };
-        let thunder_app_task = thunder_app
-            .spawn_command_with_args::<String, String, _, _, _>([], [], {
-                let res_tx = res_tx.clone();
-                move |err| {
-                    let _err: Result<(), _> = res_tx.unbounded_send(Err(err));
-                }
-            });
-        tracing::debug!("Started thunder");
-        sleep(Duration::from_secs(1)).await;
-        let rpc_client = jsonrpsee::http_client::HttpClient::builder()
-            .build(format!("http://127.0.0.1:{}", reserved_ports.rpc.port()))?;
+        let (thunder_app_task, rpc_client) =
+            start_thunder_app_and_wait_for_mainchain_sync(
+                &thunder_app,
+                reserved_ports.rpc.port(),
+                res_tx,
+            )
+            .await?;
         tracing::debug!("Generating mnemonic seed phrase");
         let mnemonic = rpc_client.generate_mnemonic().await?;
         tracing::debug!("Setting mnemonic seed phrase");
@@ -229,6 +317,7 @@ impl Sidechain for PostSetup {
             rpc_client,
             deposit_address,
             reserved_ports,
+            thunder_app,
         })
     }
 

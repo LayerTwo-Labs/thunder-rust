@@ -1,16 +1,10 @@
 //! Mailbox for a peer connection task
 
-use std::{
-    sync::{
-        Arc,
-        atomic::{self, AtomicBool},
-    },
-    task::Poll,
-};
+use std::{sync::Arc, task::Poll};
 
 use futures::{
-    Stream, StreamExt as _, TryFutureExt as _,
-    channel::mpsc,
+    FutureExt as _, Stream, StreamExt as _, TryFutureExt as _,
+    channel::{mpsc, oneshot},
     stream::{self, BoxStream, Fuse, SelectAll},
 };
 use quinn::SendStream;
@@ -19,11 +13,13 @@ use tokio_stream::wrappers::IntervalStream;
 
 use crate::{
     net::peer::{
-        Connection, PeerResponseItem, PeerStateId,
+        AtomicConnectionStage, Connection, ConnectionStage, PeerResponseItem,
+        PeerStateId,
         error::{self, mailbox::Error},
         message::{Request, RequestMessage},
         request_queue,
     },
+    types::Version,
     util::join_set,
 };
 
@@ -56,10 +52,12 @@ pub enum MailboxItem {
     Error(Error),
     /// Response computed on owned task set
     ForwardResponse(ForwardResponseItem),
-    /// Internal messages from the connection task / net task / node
-    InternalMessage(InternalMessage),
     /// Signals that a heartbeat message should be sent to the peer
     Heartbeat,
+    /// Signals that the peer's initial heartbeat was accepted
+    InitialHeartbeatAccepted(Version),
+    /// Internal messages from the connection task / net task / node
+    InternalMessage(InternalMessage),
     /// Request received from peer
     PeerRequest((RequestMessage, SendStream)),
     /// Response received from peer
@@ -111,12 +109,13 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    /// `received_msg_successfully` is set to `True` if a valid message is
-    /// received successfully.
-    pub fn into_stream(
+    /// Upgrades `stage` to at least [`ConnectionStage::ReceivedMessage`]
+    /// when a valid message is received successfully.
+    pub(in crate::net) fn into_stream(
         self,
         connection: Connection,
-        received_msg_successfully: &Arc<AtomicBool>,
+        stage: Arc<AtomicConnectionStage>,
+        initial_heartbeat_accepted_rx: oneshot::Receiver<Version>,
     ) -> impl Stream<Item = MailboxItem> + Unpin {
         let Self {
             internal_message_rx,
@@ -126,6 +125,10 @@ impl Receiver {
             request_queue_err_rx,
         } = self;
         let (peer_response_tx, peer_response_rx) = mpsc::unbounded();
+        let initial_heartbeat_accepted_stream =
+            initial_heartbeat_accepted_rx.into_stream().filter_map(
+                async |res| res.ok().map(MailboxItem::InitialHeartbeatAccepted),
+            );
         let internal_message_stream =
             internal_message_rx.map(MailboxItem::InternalMessage);
         let blocking_task_queue_stream =
@@ -164,30 +167,34 @@ impl Receiver {
         let request_queue_err_stream = request_queue_err_rx
             .into_stream(connection.clone(), peer_response_tx)
             .map(|err| MailboxItem::Error(err.into()));
-        let peer_request_stream = stream::try_unfold((), move |()| {
-            let conn = connection.clone();
-            let received_msg_successfully = received_msg_successfully.clone();
-            let fut = async move {
-                let item = timeout(
-                    Connection::HEARTBEAT_TIMEOUT_INTERVAL,
-                    conn.receive_request().inspect_ok(|_| {
-                        received_msg_successfully
-                            .store(true, atomic::Ordering::SeqCst);
-                    }),
-                )
-                .map_err(|_| Error::HeartbeatTimeout)
-                .await??;
-                Result::<_, Error>::Ok(Some((item, ())))
-            };
-            Box::pin(fut)
+        let peer_request_stream = stream::try_unfold((), {
+            let stage = stage.clone();
+            move |()| {
+                let conn = connection.clone();
+                let stage = stage.clone();
+                let fut = async move {
+                    let item = timeout(
+                        Connection::HEARTBEAT_TIMEOUT_INTERVAL,
+                        conn.receive_request().inspect_ok(|_| {
+                            let _prev: ConnectionStage =
+                                stage.upgrade(ConnectionStage::ReceivedMessage);
+                        }),
+                    )
+                    .map_err(|_| Error::HeartbeatTimeout)
+                    .await??;
+                    Result::<_, Error>::Ok(Some((item, ())))
+                };
+                Box::pin(fut)
+            }
         })
         .map(|item| match item {
             Ok(peer_request) => MailboxItem::PeerRequest(peer_request),
             Err(err) => MailboxItem::Error(err),
         });
-        let peer_response_stream = peer_response_rx.map(|resp| {
+        let peer_response_stream = peer_response_rx.map(move |resp| {
             if resp.response.is_ok() {
-                received_msg_successfully.store(true, atomic::Ordering::SeqCst);
+                let _prev: ConnectionStage =
+                    stage.upgrade(ConnectionStage::ReceivedMessage);
             }
             MailboxItem::PeerResponse(resp)
         });
@@ -195,6 +202,7 @@ impl Receiver {
             heartbeat: heartbeat_stream.fuse(),
             blocking_task_queue: blocking_task_queue_stream.boxed(),
             others: stream::select_all([
+                initial_heartbeat_accepted_stream.boxed(),
                 internal_message_stream.boxed(),
                 forward_response_stream.boxed(),
                 send_response_stream.boxed(),

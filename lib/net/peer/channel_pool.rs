@@ -84,7 +84,7 @@ type OutboundRequestLimiter = Limiter<Request>;
 type SendHeartbeatResult = Result<(), error::connection::SendHeartbeat>;
 
 type SendRequestResult =
-    Result<PeerResponseItem, error::connection::SendRequest>;
+    Result<Option<PeerResponseItem>, error::connection::SendRequest>;
 
 type ReceiverItem = Either<error::channel_pool::SendMessage, PeerResponseItem>;
 
@@ -108,13 +108,14 @@ impl Receiver {
                         error::channel_pool::Task::Heartbeat(err).into(),
                     )),
                 });
-        let request_stream = self.send_request_task_rx.map(|res| match res {
-            Ok(Ok(peer_response)) => Either::Right(peer_response),
-            Ok(Err(err)) => Either::Left(err.into()),
-            Err(err) => {
-                Either::Left(error::channel_pool::Task::Request(err).into())
-            }
-        });
+        let request_stream =
+            self.send_request_task_rx.filter_map(async |res| match res {
+                Ok(Ok(response)) => response.map(Either::Right),
+                Ok(Err(err)) => Some(Either::Left(err.into())),
+                Err(err) => Some(Either::Left(
+                    error::channel_pool::Task::Request(err).into(),
+                )),
+            });
         stream::select(heartbeat_stream, request_stream)
     }
 }
@@ -179,9 +180,10 @@ impl ChannelPool {
         let conn = self.connection.clone();
         self.send_request_task_spawner
             .spawn(async move {
-                let response = conn.send_request(&request).await;
+                let response = conn.send_request(&request).await?;
                 drop(guard);
-                response.map(|response| PeerResponseItem { request, response })
+                Ok(response
+                    .map(|response| PeerResponseItem { request, response }))
             })
             .map(|_: AbortHandle| ())
             .ok_or(error::channel_pool::SpawnRequestTask)
