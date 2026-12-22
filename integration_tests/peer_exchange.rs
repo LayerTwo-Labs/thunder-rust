@@ -21,7 +21,7 @@ use tracing::Instrument as _;
 
 use crate::{
     ibd::{self, ThunderNodes},
-    setup::{Init, PostSetup, StoppedPostSetup},
+    setup::{Init, PostSetup, StoppedThunderNode},
     util::BinPaths,
 };
 
@@ -287,7 +287,7 @@ async fn peer_exchange_task(
         .rpc_client
         .forget_peer(introducer.net_addr().into())
         .await?;
-    let _stopped_introducer: StoppedPostSetup = introducer.stop().await;
+    let _stopped_introducer: StoppedThunderNode = introducer.stop().await;
     let () = wait_for_disconnection(&discoverer, introducer_addr).await?;
 
     let discoverer_addr = SocketAddr::from(discoverer.net_addr());
@@ -308,7 +308,7 @@ async fn peer_exchange_task(
     // inbound_peer (which only dials initial_peer outbound and announces that
     // it is listening).
     let stopped_discoverer = discoverer.stop().await;
-    let _stopped_late_peer: StoppedPostSetup = late_peer.stop().await;
+    let _stopped_late_peer: StoppedThunderNode = late_peer.stop().await;
 
     let initial_peer = stopped_initial_peer.start(res_tx.clone()).await?;
     let inbound_peer = setup_inbound_peer(

@@ -88,12 +88,13 @@ where
         match handle.direction {
             ConnectionDirection::Outbound { .. } => {
                 if stage.initial_heartbeat_accepted() {
-                    outbound_peers.push(exchangeable.addr());
+                    outbound_peers.push(exchangeable.canonical_socket_addr());
                 }
             }
             ConnectionDirection::Inbound => {
                 if stage.peer_is_listening() {
-                    listening_inbound_peers.push(exchangeable.addr());
+                    listening_inbound_peers
+                        .push(exchangeable.canonical_socket_addr());
                 }
             }
         }
@@ -149,7 +150,7 @@ impl Dialer {
         })
     }
 
-    pub(in crate::net) fn is_own_listen_addr(
+    pub(in crate::net) fn is_self_addr(
         &self,
         addr: CanonicalSocketAddr,
     ) -> bool {
@@ -197,12 +198,12 @@ impl Dialer {
             .read()
             .values()
             .any(|handle| handle.initial_heartbeat_accepted());
-        let failed_attempts =
-            self.discovery_pool
-                .record_failure(addr, now, has_accepted_peer);
-        if has_accepted_peer
-            && failed_attempts >= MAX_VERIFIED_REACHABLE_FAILURES
-        {
+        if !has_accepted_peer {
+            let () = self.discovery_pool.record_cooldown(addr, now);
+            return Ok(());
+        }
+        let failed_attempts = self.discovery_pool.record_failure(addr, now);
+        if failed_attempts >= MAX_VERIFIED_REACHABLE_FAILURES {
             let now = UnixTimestampSecs::now();
             let is_stale_verified_reachable = {
                 let rotxn = self.env.read_txn().map_err(EnvError::from)?;
@@ -320,9 +321,9 @@ impl Dialer {
                         from_peer,
                         addr,
                     )?;
-                    let canonical = exchangeable.addr();
+                    let canonical = exchangeable.canonical_socket_addr();
                     (self.net.ip_families.supports(canonical)
-                        && !self.is_own_listen_addr(canonical)
+                        && !self.is_self_addr(canonical)
                         && !active_peers_read.contains_key(&canonical))
                     .then_some(exchangeable)
                 })
@@ -335,7 +336,7 @@ impl Dialer {
             let rotxn = self.env.read_txn().map_err(EnvError::from)?;
             let mut valid = Vec::with_capacity(candidate_addrs.len());
             for exchangeable in candidate_addrs {
-                let canonical = exchangeable.addr();
+                let canonical = exchangeable.canonical_socket_addr();
                 if self
                     .net
                     .known_peers

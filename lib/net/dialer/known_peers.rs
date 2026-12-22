@@ -11,7 +11,7 @@ use sneed::{DbError, EnvError};
 use crate::{
     net::{
         CanonicalPeerAddress, CanonicalSocketAddr, ConnectionKey,
-        dialer::{Dialer, PendingDialReady, PendingResolution},
+        dialer::{DialResolution, Dialer, PendingResolution},
         error,
     },
     types::net::ResolvedPeerAddress,
@@ -264,16 +264,16 @@ impl Dialer {
         }
     }
 
-    pub(in crate::net::dialer) fn handle_dial_ready(
+    pub(in crate::net::dialer) fn handle_dial_resolved(
         &mut self,
-        ready: PendingDialReady,
+        resolution: DialResolution,
         now: Instant,
     ) -> Result<(), error::FatalError> {
-        let PendingDialReady {
+        let DialResolution {
             id,
             peer_addr,
             resolved,
-        } = ready;
+        } = resolution;
         let pending = match self.pending.entry(peer_addr.clone()) {
             hash_map::Entry::Occupied(entry) if entry.get().id == id => {
                 entry.remove()

@@ -98,7 +98,7 @@ impl ExchangeableSocketAddr {
         Self::new(network, None, candidate)
     }
 
-    pub(in crate::net) fn addr(self) -> CanonicalSocketAddr {
+    pub(in crate::net) fn canonical_socket_addr(self) -> CanonicalSocketAddr {
         self.0
     }
 }

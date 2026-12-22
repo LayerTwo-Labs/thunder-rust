@@ -103,7 +103,7 @@ pub enum CreateWithdrawalError {
     RpcClient(#[from] jsonrpsee::core::ClientError),
 }
 
-async fn start_thunder_app(
+async fn start_thunder_app_and_wait_for_mainchain_sync(
     thunder_app: &ThunderApp,
     rpc_port: u16,
     res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
@@ -140,13 +140,13 @@ async fn start_thunder_app(
 }
 
 #[derive(Debug)]
-pub struct StoppedPostSetup {
+pub struct StoppedThunderNode {
     deposit_address: thunder::types::Address,
     reserved_ports: ReservedPorts,
     thunder_app: ThunderApp,
 }
 
-impl StoppedPostSetup {
+impl StoppedThunderNode {
     pub async fn start(
         self,
         res_tx: mpsc::UnboundedSender<anyhow::Result<()>>,
@@ -157,8 +157,12 @@ impl StoppedPostSetup {
             thunder_app,
         } = self;
         let (thunder_app_task, rpc_client) =
-            start_thunder_app(&thunder_app, reserved_ports.rpc.port(), res_tx)
-                .await?;
+            start_thunder_app_and_wait_for_mainchain_sync(
+                &thunder_app,
+                reserved_ports.rpc.port(),
+                res_tx,
+            )
+            .await?;
         Ok(PostSetup {
             _thunder_app_task: thunder_app_task,
             rpc_client,
@@ -187,7 +191,7 @@ pub struct PostSetup {
 impl PostSetup {
     /// Stop the Thunder process while keeping its data directory and reserved
     /// ports so it can be started again.
-    pub async fn stop(self) -> StoppedPostSetup {
+    pub async fn stop(self) -> StoppedThunderNode {
         let Self {
             _thunder_app_task,
             rpc_client: _,
@@ -198,7 +202,7 @@ impl PostSetup {
         let task = _thunder_app_task.into_inner();
         task.abort();
         let _join_res: Result<(), tokio::task::JoinError> = task.await;
-        StoppedPostSetup {
+        StoppedThunderNode {
             deposit_address,
             reserved_ports,
             thunder_app,
@@ -296,8 +300,12 @@ impl Sidechain for PostSetup {
             rpc_port: reserved_ports.rpc.port(),
         };
         let (thunder_app_task, rpc_client) =
-            start_thunder_app(&thunder_app, reserved_ports.rpc.port(), res_tx)
-                .await?;
+            start_thunder_app_and_wait_for_mainchain_sync(
+                &thunder_app,
+                reserved_ports.rpc.port(),
+                res_tx,
+            )
+            .await?;
         tracing::debug!("Generating mnemonic seed phrase");
         let mnemonic = rpc_client.generate_mnemonic().await?;
         tracing::debug!("Setting mnemonic seed phrase");

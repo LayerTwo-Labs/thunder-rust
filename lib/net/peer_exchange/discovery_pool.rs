@@ -72,24 +72,27 @@ impl AttemptCooldown {
         })
     }
 
-    fn record(&mut self, addr: CanonicalSocketAddr, now: Instant) {
-        let _: u8 = self.record_failure(addr, now, false);
+    fn record_attempt(&mut self, addr: CanonicalSocketAddr, now: Instant) {
+        let mut entry = self.attempts.remove(&addr).unwrap_or(CooldownEntry {
+            failed_attempts: 0,
+            last_attempt: now,
+        });
+        entry.last_attempt = now;
+        let _prev = self.attempts.insert(addr, entry);
+        let () = self.enforce_capacity(now);
     }
 
     fn record_failure(
         &mut self,
         addr: CanonicalSocketAddr,
         now: Instant,
-        count_failure: bool,
     ) -> u8 {
         let mut entry = self.attempts.remove(&addr).unwrap_or(CooldownEntry {
             failed_attempts: 0,
             last_attempt: now,
         });
         entry.last_attempt = now;
-        if count_failure {
-            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
-        }
+        entry.failed_attempts = entry.failed_attempts.saturating_add(1);
         let failed_attempts = entry.failed_attempts;
         let _prev = self.attempts.insert(addr, entry);
         let () = self.enforce_capacity(now);
@@ -194,7 +197,7 @@ impl DiscoveryPool {
         addr: CanonicalSocketAddr,
         now: Instant,
     ) {
-        let () = self.cooldown.record(addr, now);
+        self.cooldown.record_attempt(addr, now);
     }
 
     /// Record a dial attempt for `addr`. Untried addresses remain in the pool
@@ -205,7 +208,7 @@ impl DiscoveryPool {
         addr: CanonicalSocketAddr,
         now: Instant,
     ) {
-        let () = self.cooldown.record(addr, now);
+        self.cooldown.record_attempt(addr, now);
         let evict = match self.untried.get_mut(&addr) {
             Some(entry) => {
                 entry.attempts = entry.attempts.saturating_add(1);
@@ -218,16 +221,14 @@ impl DiscoveryPool {
         }
     }
 
-    /// Record a pre-heartbeat dial failure for `addr`. When `count_failure` is
-    /// `true`, increments the consecutive failure count for exponential
-    /// backoff and returns the updated count.
+    /// Record a dial failure for `addr`. Increments the consecutive failure
+    /// count for exponential backoff and returns the updated count.
     pub(in crate::net) fn record_failure(
         &mut self,
         addr: CanonicalSocketAddr,
         now: Instant,
-        count_failure: bool,
     ) -> u8 {
-        self.cooldown.record_failure(addr, now, count_failure)
+        self.cooldown.record_failure(addr, now)
     }
 
     /// Remove `addr` from the untried pool (if present) and apply exponential
@@ -238,7 +239,7 @@ impl DiscoveryPool {
         now: Instant,
     ) {
         let _: bool = self.remove_untried(addr);
-        let _: u8 = self.cooldown.record_failure(addr, now, true);
+        let _: u8 = self.cooldown.record_failure(addr, now);
     }
 
     pub(in crate::net::peer_exchange) fn mark_verified_reachable(
@@ -259,7 +260,7 @@ impl DiscoveryPool {
     where
         R: rand::CryptoRng,
     {
-        let addr = addr.addr();
+        let addr = addr.canonical_socket_addr();
         if self.untried.contains_key(&addr) || self.is_in_cooldown(addr, now) {
             return false;
         }

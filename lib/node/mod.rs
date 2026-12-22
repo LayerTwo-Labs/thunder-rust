@@ -334,7 +334,10 @@ where
         Tx: BorrowMut<AuthorizedTransaction>,
     {
         {
-            let () = self.task_handles.mainchain.ensure_synced()?;
+            let () = self
+                .task_handles
+                .mainchain
+                .ensure_initial_mainchain_sync_complete()?;
             let mut rotxn = self.env.write_txn().map_err(EnvError::from)?;
             self.state.regenerate_proof(
                 &rotxn,
@@ -433,7 +436,11 @@ where
     pub fn try_get_synced_mainchain_tip(
         &self,
     ) -> Result<Option<NonZeroBitcoinBlockHash>, Error> {
-        match self.task_handles.mainchain.ensure_synced() {
+        match self
+            .task_handles
+            .mainchain
+            .ensure_initial_mainchain_sync_complete()
+        {
             Ok(()) => (),
             Err(error::mainchain_task::NotSynced) => return Ok(None),
         }
@@ -446,13 +453,22 @@ where
         Ok(mainchain_tip.try_block_hash())
     }
 
-    pub fn ensure_mainchain_synced(&self) -> Result<(), Error> {
-        let () = self.task_handles.mainchain.ensure_synced()?;
+    pub fn ensure_initial_mainchain_sync_complete(&self) -> Result<(), Error> {
+        let () = self
+            .task_handles
+            .mainchain
+            .ensure_initial_mainchain_sync_complete()?;
         Ok(())
     }
 
-    pub async fn wait_until_mainchain_synced(&self) -> Result<(), Error> {
-        let () = self.task_handles.mainchain.wait_until_synced().await?;
+    pub async fn wait_until_initial_mainchain_sync_complete(
+        &self,
+    ) -> Result<(), Error> {
+        let () = self
+            .task_handles
+            .mainchain
+            .wait_until_initial_mainchain_sync_complete()
+            .await?;
         Ok(())
     }
 
@@ -597,7 +613,10 @@ where
         number: usize,
     ) -> Result<(Vec<Authorized<FilledTransaction>>, bitcoin::Amount), Error>
     {
-        let () = self.task_handles.mainchain.ensure_synced()?;
+        let () = self
+            .task_handles
+            .mainchain
+            .ensure_initial_mainchain_sync_complete()?;
         let mut rwtxn = self.env.write_txn().map_err(EnvError::from)?;
         let transactions = self.mempool.take(&rwtxn, number)?;
         let mut fee = bitcoin::Amount::ZERO;

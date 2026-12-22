@@ -32,7 +32,7 @@ fn enable_peer_exchange(
     is_outbound: bool,
     request_queue: &request_queue::Sender,
 ) -> Result<(), error::request_queue::SendRequest> {
-    let prev = stage.upgrade(ConnectionStage::PeerExchange);
+    let prev = stage.upgrade(ConnectionStage::PeerExchangeEnabled);
     if !prev.supports_peer_exchange() && is_outbound {
         let _: bool = request_queue.send_request(Request::AnnounceListening)?;
         let _: bool = request_queue.send_request(GetPeersRequest.into())?;
@@ -62,7 +62,7 @@ impl TaskRunner {
                     if !prev.peer_is_listening() {
                         let () = self
                             .info_tx
-                            .unbounded_send(Info::ListeningPeer)
+                            .unbounded_send(Info::PeerListening)
                             .map_err(|_| Error::SendInfo)?;
                     }
                 } else {
@@ -84,8 +84,9 @@ impl TaskRunner {
         if initial_heartbeat_accepted {
             match &mut self.state.directional_state {
                 DirectionalTaskState::Inbound { .. } => {
-                    let _prev: ConnectionStage =
-                        self.stage.upgrade(ConnectionStage::PeerExchange);
+                    let _prev: ConnectionStage = self
+                        .stage
+                        .upgrade(ConnectionStage::PeerExchangeEnabled);
                 }
                 DirectionalTaskState::Outbound => {}
             }
@@ -211,7 +212,7 @@ impl TaskRunner {
                         if initial_heartbeat_accepted {
                             let _prev: ConnectionStage = self
                                 .stage
-                                .upgrade(ConnectionStage::PeerExchange);
+                                .upgrade(ConnectionStage::PeerExchangeEnabled);
                             *get_peers = InboundGetPeersState::Served;
                             let () = self.queue_peers_response(response_tx);
                             Ok(())
@@ -249,7 +250,7 @@ impl TaskRunner {
         let is_first_heartbeat = self.state.peer_state.is_none();
         let state_changed = {
             let rotxn = self.ctxt.env.read_txn().map_err(EnvError::from)?;
-            self.state.handle_peer_state(
+            self.state.record_peer_state(
                 &rotxn,
                 &self.ctxt.archive,
                 new_peer_state,
@@ -269,7 +270,7 @@ impl TaskRunner {
         self.mailbox_tx
             .blocking_task_queue_tx
             .unbounded_send(Box::new(move || {
-                let () = Self::handle_peer_state(
+                let () = Self::process_peer_state(
                     &ctxt,
                     &info_tx,
                     &request_queue,
@@ -315,7 +316,7 @@ impl TaskRunner {
                     if !prev.peer_is_listening() {
                         let () = self
                             .info_tx
-                            .unbounded_send(Info::ListeningPeer)
+                            .unbounded_send(Info::PeerListening)
                             .map_err(|_| Error::SendInfo)?;
                     }
                 }

@@ -80,17 +80,17 @@ struct NetTask {
     mainchain_task: MainchainTaskHandle,
     mainchain_task_event_rx: UnboundedReceiver<MainchainBlockEvent>,
     net_driver: net::Driver,
-    /// Receive a tip that is ready to reorg to, with the address of the peer
-    /// connection that caused the request, if it originated from a peer.
-    /// If the request originates from this node, then the socket address is
-    /// None.
+    /// Receive a tip that is ready to reorg to, with the connection key of
+    /// the peer connection that caused the request, if it originated from a
+    /// peer. If the request originates from this node, then the connection key
+    /// is `None`.
     /// An optional oneshot sender can be used receive the result of attempting
     /// to reorg to the new tip, on the corresponding oneshot receiver.
     new_tip_ready_rx: UnboundedReceiver<NewTipReadyMessage>,
-    /// Push a tip that is ready to reorg to, with the address of the peer
-    /// connection that caused the request, if it originated from a peer.
-    /// If the request originates from this node, then the socket address is
-    /// None.
+    /// Push a tip that is ready to reorg to, with the connection key of the
+    /// peer connection that caused the request, if it originated from a peer.
+    /// If the request originates from this node, then the connection key is
+    /// `None`.
     /// An optional oneshot sender can be used receive the result of attempting
     /// to reorg to the new tip, on the corresponding oneshot receiver.
     new_tip_ready_tx: UnboundedSender<NewTipReadyMessage>,
@@ -253,7 +253,9 @@ impl NetTask {
         }
         rwtxn.commit().map_err(RwTxnError::from)?;
         // broadcast
-        let () = ctxt.net.push_tx(HashSet::from_iter([key.addr()]), &new_tx);
+        let () = ctxt
+            .net
+            .push_tx(HashSet::from_iter([key.socket_addr()]), &new_tx);
         Ok(())
     }
 
@@ -301,7 +303,7 @@ impl NetTask {
     async fn run(self) -> Result<(), Error> {
         let () = self
             .mainchain_task
-            .wait_until_synced()
+            .wait_until_initial_mainchain_sync_complete()
             .await
             .map_err(|_| Error::MainchainNotSynced)?;
         tracing::debug!("starting net task");
@@ -314,8 +316,8 @@ impl NetTask {
             .map(|event| event.map_err(Error::from))
             .map(MailboxItem::NetEvent);
         let new_tip_ready_stream =
-            self.new_tip_ready_rx.map(|(block_hash, addr, resp_tx)| {
-                MailboxItem::NewTipReady(block_hash, addr, resp_tx)
+            self.new_tip_ready_rx.map(|(tip, key, resp_tx)| {
+                MailboxItem::NewTipReady(tip, key, resp_tx)
             });
         let mut mailbox_stream = stream::select_all([
             mainchain_task_event_stream.boxed(),
@@ -342,10 +344,10 @@ impl NetTask {
                         )
                     })?;
                 }
-                MailboxItem::NewTipReady(new_tip, addr, resp_tx) => {
+                MailboxItem::NewTipReady(new_tip, key, resp_tx) => {
                     let () = tokio::task::block_in_place(|| {
                         Self::handle_new_tip_ready(
-                            &self.ctxt, new_tip, addr, resp_tx,
+                            &self.ctxt, new_tip, key, resp_tx,
                         )
                     })?;
                 }
@@ -360,10 +362,10 @@ impl NetTask {
 #[derive(Clone)]
 pub(in crate::node) struct NetTaskHandle {
     task: Arc<JoinHandle<()>>,
-    /// Push a tip that is ready to reorg to, with the address of the peer
-    /// connection that caused the request, if it originated from a peer.
-    /// If the request originates from this node, then the socket address is
-    /// None.
+    /// Push a tip that is ready to reorg to, with the connection key of the
+    /// peer connection that caused the request, if it originated from a peer.
+    /// If the request originates from this node, then the connection key is
+    /// `None`.
     /// An optional oneshot sender can be used receive the result of attempting
     /// to reorg to the new tip, on the corresponding oneshot receiver.
     new_tip_ready_tx: UnboundedSender<NewTipReadyMessage>,

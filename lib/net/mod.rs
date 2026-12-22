@@ -52,7 +52,10 @@ pub(in crate::net) use addr::{
 pub(crate) use driver::Driver;
 use driver::DriverCommand;
 pub(crate) use driver::Event;
-use endpoint::{BoundServerEndpoint, bind_server_endpoint, configure_client};
+use endpoint::{
+    BoundServerEndpoint, SelfConnectionTracker, bind_server_endpoint,
+    configure_client,
+};
 pub use error::Error;
 use peer::{
     ActivePeers, Connection, ConnectionContext as PeerConnectionCtxt,
@@ -199,7 +202,7 @@ fn open_or_create_known_peers(
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(in crate::net) enum DialOutcome {
+pub(in crate::net) enum DiscoveredDialOutcome {
     ConcurrentDialLimitReached,
     DuplicateNetGroup,
     OutboundSlotsFull,
@@ -346,14 +349,14 @@ impl Net {
                 source: DialSource::Known(_),
             } => (false, true),
         };
-        let _send_err: Result<(), _> = self.driver_cmd_tx.unbounded_send(
-            DriverCommand::ManualDisconnect {
-                key,
-                known_aliases,
-                was_discovered,
-                was_outbound,
-            },
-        );
+        let _send_err: Result<(), _> =
+            self.driver_cmd_tx
+                .unbounded_send(DriverCommand::Disconnect {
+                    key,
+                    known_aliases,
+                    was_discovered,
+                    was_outbound,
+                });
         true
     }
 
@@ -432,7 +435,7 @@ impl Net {
         };
         let _send_err: Result<(), _> = self
             .driver_cmd_tx
-            .unbounded_send(DriverCommand::InvalidPeer(removed_invalid_peer));
+            .unbounded_send(DriverCommand::Invalidate(removed_invalid_peer));
     }
 
     // TODO: This should have more context.
@@ -546,7 +549,10 @@ impl Net {
             };
             let client_config = configure_client(
                 self.server_cert_der.clone(),
-                (addr, self.confirmed_self_addrs.clone()),
+                SelfConnectionTracker::new(
+                    addr,
+                    self.confirmed_self_addrs.clone(),
+                ),
             )?;
             self.server.connect_with(
                 client_config,
@@ -606,24 +612,24 @@ impl Net {
         &self,
         env: Env<heed::WithoutTls>,
         addr: CanonicalSocketAddr,
-    ) -> Result<DialOutcome, error::DialPeer> {
+    ) -> Result<DiscoveredDialOutcome, error::DialPeer> {
         if self.reconnect_blocked_addrs.read().contains(&addr) {
-            return Ok(DialOutcome::ReconnectBlocked);
+            return Ok(DiscoveredDialOutcome::ReconnectBlocked);
         }
         {
             let active_peers_read = self.active_peers.read();
             if Dialer::available_discovered_outbound_slots(&active_peers_read)
                 == 0
             {
-                return Ok(DialOutcome::OutboundSlotsFull);
+                return Ok(DiscoveredDialOutcome::OutboundSlotsFull);
             }
             if Self::in_flight_discovered_dials(&active_peers_read)
                 >= MAX_CONCURRENT_DISCOVERED_DIALS
             {
-                return Ok(DialOutcome::ConcurrentDialLimitReached);
+                return Ok(DiscoveredDialOutcome::ConcurrentDialLimitReached);
             }
             if Dialer::has_outbound_netgroup(&active_peers_read, addr) {
-                return Ok(DialOutcome::DuplicateNetGroup);
+                return Ok(DiscoveredDialOutcome::DuplicateNetGroup);
             }
         }
         self.start_outbound_connection(
@@ -632,7 +638,7 @@ impl Net {
             DialSource::Discovered,
             HashSet::new(),
         )
-        .map(DialOutcome::Started)
+        .map(DiscoveredDialOutcome::Started)
     }
 
     pub async fn resolve_peer_address<S>(
@@ -665,7 +671,7 @@ impl Net {
         let (result_tx, result_rx) = oneshot::channel();
         let () = self
             .driver_cmd_tx
-            .unbounded_send(DriverCommand::ConnectRequested {
+            .unbounded_send(DriverCommand::Connect {
                 peer_addr,
                 resolved_addr,
                 result_tx,
@@ -695,7 +701,7 @@ impl Net {
         };
         let _send_err: Result<(), _> = self
             .driver_cmd_tx
-            .unbounded_send(DriverCommand::Forgotten(peer_address));
+            .unbounded_send(DriverCommand::Forget(peer_address));
         Ok(known)
     }
 
@@ -879,7 +885,7 @@ impl Net {
             .get(&key.addr)
             .filter(|handle| handle.id == key.id)
         else {
-            let err = Error::MissingPeerConnection(key.addr());
+            let err = Error::MissingPeerConnection(key.socket_addr());
             tracing::warn!("{:#}", ErrorChain::new(&err));
             return false;
         };

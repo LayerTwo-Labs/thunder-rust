@@ -138,12 +138,12 @@ pub enum Info {
     },
     /// First heartbeat accepted by the peer state checks.
     InitialHeartbeatAccepted,
-    /// Peer announced listening after its first heartbeat was accepted.
-    ListeningPeer,
     /// New tip ready (body and header exist in archive, BMM verified)
     NewTipReady(Tip),
     NewTransaction(AuthorizedTransaction),
     PeerAddressAnnounced(CanonicalSocketAddr),
+    /// Peer announced listening after its first heartbeat was accepted.
+    PeerListening,
     Response(Box<(ResponseMessage, Request)>),
 }
 
@@ -407,7 +407,7 @@ pub(in crate::net) enum ConnectionStage {
     Connected = 1,
     ReceivedMessage = 2,
     InitialHeartbeatAccepted = 3,
-    PeerExchange = 4,
+    PeerExchangeEnabled = 4,
     PeerListening = 5,
 }
 
@@ -416,7 +416,7 @@ impl ConnectionStage {
         match self {
             Self::Connecting | Self::Connected | Self::ReceivedMessage => false,
             Self::InitialHeartbeatAccepted
-            | Self::PeerExchange
+            | Self::PeerExchangeEnabled
             | Self::PeerListening => true,
         }
     }
@@ -427,7 +427,7 @@ impl ConnectionStage {
             | Self::Connected
             | Self::ReceivedMessage
             | Self::InitialHeartbeatAccepted
-            | Self::PeerExchange => false,
+            | Self::PeerExchangeEnabled => false,
             Self::PeerListening => true,
         }
     }
@@ -437,7 +437,7 @@ impl ConnectionStage {
             Self::Connecting | Self::Connected => false,
             Self::ReceivedMessage
             | Self::InitialHeartbeatAccepted
-            | Self::PeerExchange
+            | Self::PeerExchangeEnabled
             | Self::PeerListening => true,
         }
     }
@@ -448,7 +448,7 @@ impl ConnectionStage {
             | Self::Connected
             | Self::ReceivedMessage
             | Self::InitialHeartbeatAccepted => false,
-            Self::PeerExchange | Self::PeerListening => true,
+            Self::PeerExchangeEnabled | Self::PeerListening => true,
         }
     }
 }
@@ -460,7 +460,7 @@ impl From<ConnectionStage> for PeerConnectionStatus {
             ConnectionStage::Connected
             | ConnectionStage::ReceivedMessage
             | ConnectionStage::InitialHeartbeatAccepted
-            | ConnectionStage::PeerExchange
+            | ConnectionStage::PeerExchangeEnabled
             | ConnectionStage::PeerListening => Self::Connected,
         }
     }
@@ -531,7 +531,7 @@ impl ConnectionKey {
         }
     }
 
-    pub fn addr(&self) -> SocketAddr {
+    pub fn socket_addr(&self) -> SocketAddr {
         self.addr.socket_addr()
     }
 }

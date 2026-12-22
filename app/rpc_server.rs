@@ -82,7 +82,7 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
         let () = self
             .app
             .node
-            .ensure_mainchain_synced()
+            .ensure_initial_mainchain_sync_complete()
             .map_err(custom_err)?;
         let resolved_addr = self
             .app

@@ -61,18 +61,18 @@ struct ContextMut<'a, Transport> {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SyncStatus {
-    NotSynced,
-    Synced,
+enum InitialMainchainSyncStatus {
+    Pending,
+    Complete,
 }
 
 struct MainchainTask<Transport = tonic::transport::Channel> {
     archive: Archive,
     env: sneed::Env<heed::WithoutTls>,
     event_tx: UnboundedSender<MainchainBlockEvent>,
+    initial_mainchain_sync_status_tx: watch::Sender<InitialMainchainSyncStatus>,
     mainchain: ValidatorClient<Transport>,
     request_rx: UnboundedReceiver<(Request, oneshot::Sender<Response>)>,
-    sync_status_tx: watch::Sender<SyncStatus>,
 }
 
 impl<Transport> MainchainTask<Transport>
@@ -517,7 +517,8 @@ where
                 source: Box::new(err),
             })?;
         }
-        self.sync_status_tx.send_replace(SyncStatus::Synced);
+        self.initial_mainchain_sync_status_tx
+            .send_replace(InitialMainchainSyncStatus::Complete);
         enum MailboxItem {
             BlockEvent(proto::mainchain::Event),
             Request {
@@ -569,8 +570,9 @@ where
 /// Task is aborted on drop.
 #[derive(Clone)]
 pub(in crate::node) struct MainchainTaskHandle {
+    initial_mainchain_sync_status_rx:
+        watch::Receiver<InitialMainchainSyncStatus>,
     request_tx: mpsc::UnboundedSender<(Request, oneshot::Sender<Response>)>,
-    sync_status_rx: watch::Receiver<SyncStatus>,
     task: Arc<JoinHandle<()>>,
 }
 
@@ -588,37 +590,47 @@ impl MainchainTaskHandle {
     {
         let (request_tx, request_rx) = mpsc::unbounded();
         let (event_tx, event_rx) = mpsc::unbounded();
-        let (sync_status_tx, sync_status_rx) =
-            watch::channel(SyncStatus::NotSynced);
+        let (
+            initial_mainchain_sync_status_tx,
+            initial_mainchain_sync_status_rx,
+        ) = watch::channel(InitialMainchainSyncStatus::Pending);
         let task = MainchainTask {
             archive,
             env,
             event_tx,
+            initial_mainchain_sync_status_tx,
             mainchain,
             request_rx,
-            sync_status_tx,
         };
         let task = spawn(supervise("Mainchain", task.run(), fatal_error_tx));
         let task_handle = MainchainTaskHandle {
+            initial_mainchain_sync_status_rx,
             request_tx,
-            sync_status_rx,
             task: Arc::new(task),
         };
         (task_handle, event_rx)
     }
 
-    pub fn ensure_synced(&self) -> Result<(), error::NotSynced> {
-        let sync_status = *self.sync_status_rx.borrow();
-        match sync_status {
-            SyncStatus::NotSynced => Err(error::NotSynced),
-            SyncStatus::Synced => Ok(()),
+    pub fn ensure_initial_mainchain_sync_complete(
+        &self,
+    ) -> Result<(), error::NotSynced> {
+        let initial_mainchain_sync_status =
+            *self.initial_mainchain_sync_status_rx.borrow();
+        match initial_mainchain_sync_status {
+            InitialMainchainSyncStatus::Pending => Err(error::NotSynced),
+            InitialMainchainSyncStatus::Complete => Ok(()),
         }
     }
 
-    pub async fn wait_until_synced(&self) -> Result<(), error::NotSynced> {
-        let mut sync_status_rx = self.sync_status_rx.clone();
-        let _sync_status = sync_status_rx
-            .wait_for(|status| matches!(*status, SyncStatus::Synced))
+    pub async fn wait_until_initial_mainchain_sync_complete(
+        &self,
+    ) -> Result<(), error::NotSynced> {
+        let mut initial_mainchain_sync_status_rx =
+            self.initial_mainchain_sync_status_rx.clone();
+        let _initial_mainchain_sync_status = initial_mainchain_sync_status_rx
+            .wait_for(|status| {
+                matches!(*status, InitialMainchainSyncStatus::Complete)
+            })
             .await
             .map_err(|_| error::NotSynced)?;
         Ok(())

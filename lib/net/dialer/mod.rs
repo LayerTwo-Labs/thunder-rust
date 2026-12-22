@@ -93,7 +93,7 @@ struct PendingDial {
 }
 
 #[derive(Debug)]
-pub(in crate::net) struct PendingDialReady {
+pub(in crate::net) struct DialResolution {
     id: DialAttemptId,
     peer_addr: CanonicalPeerAddress,
     resolved: Result<ResolvedPeerAddress, ResolvePeerAddress>,
@@ -112,6 +112,13 @@ struct DisconnectedPeer {
     received_msg_successfully: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(in crate::net::dialer) enum DiscoveredDisconnectKind {
+    NonReconnectable,
+    Unverified,
+    Verified,
+}
+
 enum PendingResolution {
     Resolve,
     Resolved(ResolvedPeerAddress),
@@ -119,7 +126,7 @@ enum PendingResolution {
 
 #[derive(Debug)]
 pub(in crate::net) enum DialerEvent {
-    DialReady(PendingDialReady),
+    DialResolved(DialResolution),
     Refill,
     TaskError(tokio::task::JoinError),
 }
@@ -132,7 +139,7 @@ pub(in crate::net) struct Dialer {
     pub(in crate::net) net: Net,
     next_dial_attempt_id: u64,
     pending: HashMap<CanonicalPeerAddress, PendingDial>,
-    pending_spawner: join_set::Spawner<PendingDialReady>,
+    pending_spawner: join_set::Spawner<DialResolution>,
     reconnect_backoff: HashMap<CanonicalPeerAddress, ReconnectBackoff>,
     pub(in crate::net) rng: ChaCha20Rng,
     pub(in crate::net) verified_reachable_peers: VerifiedReachablePeers,
@@ -151,7 +158,7 @@ impl Dialer {
     ) -> (Self, BoxStream<'static, DialerEvent>) {
         let (pending_spawner, pending_rx) = join_set::new();
         let pending_stream = pending_rx.filter_map(async |res| match res {
-            Ok(ready) => Some(DialerEvent::DialReady(ready)),
+            Ok(resolution) => Some(DialerEvent::DialResolved(resolution)),
             Err(err) if err.is_cancelled() => None,
             Err(err) => Some(DialerEvent::TaskError(err)),
         });
@@ -339,7 +346,7 @@ impl Dialer {
                 }
                 PendingResolution::Resolved(resolved) => Ok(resolved),
             };
-            PendingDialReady {
+            DialResolution {
                 id,
                 peer_addr: task_peer_addr,
                 resolved,
@@ -391,7 +398,9 @@ impl Dialer {
     ) -> Result<(), error::FatalError> {
         let now = Instant::now();
         match event {
-            DialerEvent::DialReady(ready) => self.handle_dial_ready(ready, now),
+            DialerEvent::DialResolved(resolution) => {
+                self.handle_dial_resolved(resolution, now)
+            }
             DialerEvent::Refill => {
                 let () = self.pump_known_dials()?;
                 self.refill_outbound_slots(now)
@@ -460,13 +469,21 @@ impl Dialer {
             }
             ConnectionDirection::Outbound {
                 source: DialSource::Discovered,
-            } => self.handle_discovered_disconnect(
-                key.addr,
-                known_aliases,
-                initial_heartbeat_accepted,
-                may_reconnect,
-                now,
-            ),
+            } => {
+                let disconnect_kind = if !may_reconnect {
+                    DiscoveredDisconnectKind::NonReconnectable
+                } else if initial_heartbeat_accepted {
+                    DiscoveredDisconnectKind::Verified
+                } else {
+                    DiscoveredDisconnectKind::Unverified
+                };
+                self.handle_discovered_disconnect(
+                    key.addr,
+                    known_aliases,
+                    disconnect_kind,
+                    now,
+                )
+            }
             ConnectionDirection::Outbound {
                 source: DialSource::Known(source_peer_addr),
             } => {

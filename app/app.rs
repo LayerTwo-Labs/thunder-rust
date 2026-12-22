@@ -512,7 +512,10 @@ impl App {
         &self,
         fee: Option<bitcoin::Amount>,
     ) -> Result<BlockTemplate, Error> {
-        let () = self.node.wait_until_mainchain_synced().await?;
+        let () = self
+            .node
+            .wait_until_initial_mainchain_sync_complete()
+            .await?;
         let prev_main_hash = self
             .node
             .with_cusf_mainchain(|cusf_mainchain| cusf_mainchain.clone())

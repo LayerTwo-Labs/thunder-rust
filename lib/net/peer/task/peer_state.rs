@@ -445,7 +445,7 @@ impl TaskRunner {
     ///   * verify BMM
     ///   * request missing bodies
     ///   * notify net task / node that new tip is ready
-    pub(in crate::net::peer::task) fn handle_peer_state(
+    pub(in crate::net::peer::task) fn process_peer_state(
         ctxt: &ConnectionContext,
         info_tx: &mpsc::UnboundedSender<Info>,
         request_queue: &request_queue::Sender,

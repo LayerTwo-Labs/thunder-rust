@@ -120,7 +120,7 @@ impl TaskState {
     /// Validate a peer's state against our local mainchain tip ancestry and
     /// cache it if valid, evicting the least recently received states if the
     /// cache is full. Returns whether the peer state changed.
-    fn handle_peer_state(
+    fn record_peer_state(
         &mut self,
         rotxn: &RoTxn,
         archive: &archive::Archive,
@@ -239,7 +239,7 @@ impl TaskRunner {
                     .mailbox_tx
                     .blocking_task_queue_tx
                     .unbounded_send(Box::new(move || {
-                        Self::handle_peer_state(
+                        Self::process_peer_state(
                             &ctxt,
                             &info_tx,
                             &request_queue,
@@ -438,7 +438,7 @@ mod tests {
             .map(|patch| {
                 let state = peer_state(patch as u64);
                 let _changed: PeerStateChanged =
-                    task_state.handle_peer_state(&rotxn, &archive, state)?;
+                    task_state.record_peer_state(&rotxn, &archive, state)?;
                 Ok::<_, anyhow::Error>(PeerStateId::from(&state))
             })
             .collect::<Result<_, _>>()?;

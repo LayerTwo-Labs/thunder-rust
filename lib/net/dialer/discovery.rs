@@ -6,8 +6,8 @@ use sneed::{DbError, EnvError};
 
 use crate::{
     net::{
-        CanonicalPeerAddress, CanonicalSocketAddr, DialOutcome, Net,
-        dialer::Dialer,
+        CanonicalPeerAddress, CanonicalSocketAddr, DiscoveredDialOutcome, Net,
+        dialer::{Dialer, DiscoveredDisconnectKind},
         error,
         peer_exchange::{
             ExchangeableSocketAddr, MAX_CONCURRENT_DISCOVERED_DIALS, NetGroup,
@@ -45,18 +45,18 @@ impl Dialer {
                 .try_dial_discovered_peer(self.env.clone(), addr)
                 .into_nested()
             {
-                Ok(Ok(DialOutcome::Started(key))) => {
+                Ok(Ok(DiscoveredDialOutcome::Started(key))) => {
                     let () = self.discovery_pool.record_attempt(key.addr, now);
                     tracing::debug!(%addr, "dialing discovered peer");
                     dialed += 1;
                 }
                 Ok(Ok(
-                    DialOutcome::DuplicateNetGroup
-                    | DialOutcome::ReconnectBlocked,
+                    DiscoveredDialOutcome::DuplicateNetGroup
+                    | DiscoveredDialOutcome::ReconnectBlocked,
                 )) => {}
                 Ok(Ok(
-                    DialOutcome::ConcurrentDialLimitReached
-                    | DialOutcome::OutboundSlotsFull,
+                    DiscoveredDialOutcome::ConcurrentDialLimitReached
+                    | DiscoveredDialOutcome::OutboundSlotsFull,
                 )) => {
                     return Ok(DialBatchOutcome::CapacityReached);
                 }
@@ -143,7 +143,7 @@ impl Dialer {
                 else {
                     continue;
                 };
-                let canonical = exchangeable.addr();
+                let canonical = exchangeable.canonical_socket_addr();
                 let duplicate_netgroup = NetGroup::from_addr(canonical)
                     .is_some_and(|group| outbound_netgroups.contains(&group));
                 if self.net.reconnect_blocked_addrs.read().contains(&canonical)
@@ -154,7 +154,7 @@ impl Dialer {
                         .known_peers
                         .contains_key(&rotxn, &canonical.into())?
                     || !self.net.ip_families.supports(canonical)
-                    || self.is_own_listen_addr(canonical)
+                    || self.is_self_addr(canonical)
                     || active_peers_read.contains_key(&canonical)
                 {
                     continue;
@@ -251,8 +251,7 @@ impl Dialer {
         &mut self,
         addr: CanonicalSocketAddr,
         mut known_aliases: HashSet<CanonicalPeerAddress>,
-        initial_heartbeat_accepted: bool,
-        may_reconnect: bool,
+        disconnect_kind: DiscoveredDisconnectKind,
         now: Instant,
     ) -> Result<(), error::FatalError> {
         let canonical_peer_addr = CanonicalPeerAddress::from(addr);
@@ -262,29 +261,44 @@ impl Dialer {
             let _: bool = known_aliases.insert(canonical_peer_addr.clone());
         }
         if !known_aliases.is_empty() {
-            if !may_reconnect {
-                let () = self.forget_discovered_peer(addr)?;
-                for peer_addr in &known_aliases {
-                    let () = self.clear_retry_state(peer_addr);
-                    let _: bool = self
-                        .net
-                        .reconnect_blocked_peers
-                        .write()
-                        .insert(peer_addr.clone());
+            match disconnect_kind {
+                DiscoveredDisconnectKind::NonReconnectable => {
+                    let () = self.forget_discovered_peer(addr)?;
+                    for peer_addr in &known_aliases {
+                        let () = self.clear_retry_state(peer_addr);
+                        let _: bool = self
+                            .net
+                            .reconnect_blocked_peers
+                            .write()
+                            .insert(peer_addr.clone());
+                    }
                 }
-            } else if let Some(peer_addr) = Self::preferred_reconnect_address(
-                &canonical_peer_addr,
-                &known_aliases,
-            ) {
-                let () =
-                    self.schedule_known_retry(peer_addr, known_aliases, now)?;
+                DiscoveredDisconnectKind::Unverified
+                | DiscoveredDisconnectKind::Verified => {
+                    if let Some(peer_addr) = Self::preferred_reconnect_address(
+                        &canonical_peer_addr,
+                        &known_aliases,
+                    ) {
+                        let () = self.schedule_known_retry(
+                            peer_addr,
+                            known_aliases,
+                            now,
+                        )?;
+                    }
+                }
             }
-        } else if !may_reconnect {
-            let () = self.forget_discovered_peer(addr)?;
-        } else if !initial_heartbeat_accepted {
-            let () = self.record_discovered_dial_failure(addr, now)?;
         } else {
-            let () = self.discovery_pool.record_cooldown(addr, now);
+            match disconnect_kind {
+                DiscoveredDisconnectKind::NonReconnectable => {
+                    let () = self.forget_discovered_peer(addr)?;
+                }
+                DiscoveredDisconnectKind::Unverified => {
+                    let () = self.record_discovered_dial_failure(addr, now)?;
+                }
+                DiscoveredDisconnectKind::Verified => {
+                    let () = self.discovery_pool.record_cooldown(addr, now);
+                }
+            }
         }
         let () = self.refill_outbound_slots(now)?;
         Ok(())
