@@ -446,6 +446,11 @@ where
         Ok(mainchain_tip.try_block_hash())
     }
 
+    pub fn ensure_mainchain_synced(&self) -> Result<(), Error> {
+        let () = self.task_handles.mainchain.ensure_synced()?;
+        Ok(())
+    }
+
     pub async fn wait_until_mainchain_synced(&self) -> Result<(), Error> {
         let () = self.task_handles.mainchain.wait_until_synced().await?;
         Ok(())
@@ -785,11 +790,19 @@ where
         self.net.resolve_peer_address(peer_addr).await
     }
 
-    pub fn connect_peer(&self, addr: ResolvedPeerAddress) -> Result<(), Error> {
+    pub async fn connect_peer(
+        &self,
+        addr: ResolvedPeerAddress,
+    ) -> Result<(), Error> {
         let peer_addr = addr.as_peer_address().to_owned();
-        let () = self.net.connect_peer(self.env.clone(), addr).map_err(
-            |source| crate::net::Error::ConnectPeer { peer_addr, source },
-        )?;
+        let () = self
+            .net
+            .connect_peer(self.env.clone(), addr)
+            .await
+            .map_err(|source| crate::net::Error::ConnectPeer {
+                peer_addr,
+                source,
+            })?;
         Ok(())
     }
 

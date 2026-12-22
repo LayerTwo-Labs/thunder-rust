@@ -82,8 +82,7 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
         let () = self
             .app
             .node
-            .wait_until_mainchain_synced()
-            .await
+            .ensure_mainchain_synced()
             .map_err(custom_err)?;
         let resolved_addr = self
             .app
@@ -94,6 +93,7 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
         self.app
             .node
             .connect_peer(resolved_addr)
+            .await
             .map_err(custom_err)
     }
 

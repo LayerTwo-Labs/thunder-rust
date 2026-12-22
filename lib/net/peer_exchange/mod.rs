@@ -115,18 +115,24 @@ where
 }
 
 impl Net {
-    pub(in crate::net) fn available_outbound_slots(
+    pub(in crate::net) fn known_outbound_connections(
         active_peers: &ActivePeers,
-        reserved_outbound_slots: usize,
     ) -> usize {
-        const TARGET_OUTBOUND_PEERS: usize = 8;
+        active_peers
+            .values()
+            .filter(|handle| handle.is_known_outbound())
+            .count()
+    }
+
+    pub(in crate::net) fn available_discovered_outbound_slots(
+        active_peers: &ActivePeers,
+    ) -> usize {
+        const TARGET_DISCOVERED_OUTBOUND_PEERS: usize = 8;
         let outbound = active_peers
             .values()
-            .filter(|handle| handle.is_outbound())
+            .filter(|handle| handle.is_discovered_outbound())
             .count();
-        TARGET_OUTBOUND_PEERS
-            .saturating_sub(outbound)
-            .saturating_sub(reserved_outbound_slots)
+        TARGET_DISCOVERED_OUTBOUND_PEERS.saturating_sub(outbound)
     }
 
     pub(in crate::net) fn has_outbound_netgroup(
@@ -207,8 +213,8 @@ impl Net {
                 let rotxn = env.read_txn().map_err(EnvError::from)?;
                 self.verified_reachable_peers
                     .try_get(&rotxn, addr)?
-                    .is_some_and(|last_reachable_at| {
-                        now.and_then(|now| now.elapsed_since(last_reachable_at))
+                    .is_some_and(|last_success_at| {
+                        now.and_then(|now| now.elapsed_since(last_success_at))
                             .is_some_and(|age| {
                                 age >= MIN_VERIFIED_REACHABLE_FAIL_AGE
                             })
@@ -301,14 +307,13 @@ impl Net {
             }
         };
         let () = self.discovery_pool.lock().mark_verified_reachable(key.addr);
-        if is_discovered
-            && let Some(last_reachable_at) = UnixTimestampSecs::now()
+        if is_discovered && let Some(last_success_at) = UnixTimestampSecs::now()
         {
             let mut rwtxn = env.write_txn().map_err(EnvError::from)?;
             let () = self.verified_reachable_peers.put(
                 &mut rwtxn,
                 key.addr,
-                last_reachable_at,
+                last_success_at,
             )?;
             rwtxn.commit().map_err(RwTxnError::from)?;
         }

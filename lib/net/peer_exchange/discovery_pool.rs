@@ -230,15 +230,15 @@ impl DiscoveryPool {
         self.cooldown.record_failure(addr, now, count_failure)
     }
 
-    /// Remove `addr` from the untried pool (if present) and apply cooldown,
-    /// e.g. after a permanent dial error or invalid peer rejection.
+    /// Remove `addr` from the untried pool (if present) and apply exponential
+    /// backoff after a permanent dial error or invalid peer rejection.
     pub(in crate::net) fn evict_and_cooldown(
         &mut self,
         addr: CanonicalSocketAddr,
         now: Instant,
     ) {
         let _: bool = self.remove_untried(addr);
-        let () = self.cooldown.record(addr, now);
+        let _: u8 = self.cooldown.record_failure(addr, now, true);
     }
 
     pub(in crate::net::peer_exchange) fn mark_verified_reachable(

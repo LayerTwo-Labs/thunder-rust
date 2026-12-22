@@ -110,6 +110,9 @@ pub enum DialPeer {
     #[error("invalid server name ({0})")]
     #[fatal(false)]
     InvalidServerName(String),
+    #[error("automatic reconnection to this address is blocked")]
+    #[fatal(false)]
+    ReconnectBlocked,
     /// Unspecified peer IP addresses cannot be connected to.
     /// `0.0.0.0` is one example of an "unspecified" IP.
     #[error("unspecified peer ip address (cannot connect to '{0}')")]
@@ -137,6 +140,15 @@ impl From<quinn::ConnectError> for DialPeer {
 #[derive(Debug, Error, Fatality, Split)]
 #[split(attrs(derive(Debug, Error)))]
 pub enum ConnectPeer {
+    #[error("a connection attempt to {0} is already in progress")]
+    #[fatal(false)]
+    AlreadyConnecting(String),
+    #[error(transparent)]
+    #[fatal(false)]
+    Connection(#[from] Box<ConnectionError>),
+    #[error("connection closed before the dial attempt completed")]
+    #[fatal(false)]
+    ConnectionClosed,
     #[error("failed to commit db write txn")]
     #[fatal(true)]
     DbCommit(#[source] Box<rwtxn::Commit>),
@@ -152,6 +164,12 @@ pub enum ConnectPeer {
     #[error("network driver stopped")]
     #[fatal(true)]
     DriverStopped,
+    #[error("known outbound peer capacity reached")]
+    #[fatal(false)]
+    KnownOutboundSlotsFull,
+    #[error("peer forgotten before the connection attempt started")]
+    #[fatal(false)]
+    PeerForgotten,
 }
 
 impl From<db::Put> for ConnectPeer {

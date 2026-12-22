@@ -37,24 +37,12 @@ impl SkipVerificationExceptSelf {
 impl rustls::client::danger::ServerCertVerifier for SkipVerificationExceptSelf {
     fn verify_server_cert(
         &self,
-        end_entity: &rustls::pki_types::CertificateDer,
+        _end_entity: &rustls::pki_types::CertificateDer,
         _intermediates: &[rustls::pki_types::CertificateDer],
         _server_name: &rustls::pki_types::ServerName,
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        if end_entity.as_ref() == self.own_server_cert.as_ref() {
-            if let Some((addr, self_addresses)) = &self.self_connection {
-                let mut self_addresses = self_addresses.lock();
-                if self_addresses.len() < Self::MAX_CONFIRMED_SELF_ADDRS {
-                    let _inserted: bool = self_addresses.insert(*addr);
-                }
-            }
-            tracing::debug!("refusing self-connection");
-            return Err(rustls::Error::InvalidCertificate(
-                rustls::CertificateError::ApplicationVerificationFailure,
-            ));
-        }
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -81,13 +69,26 @@ impl rustls::client::danger::ServerCertVerifier for SkipVerificationExceptSelf {
         dss: &rustls::DigitallySignedStruct,
     ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error>
     {
-        rustls::crypto::verify_tls13_signature(
+        let signature_valid = rustls::crypto::verify_tls13_signature(
             message,
             cert,
             dss,
             &rustls::crypto::ring::default_provider()
                 .signature_verification_algorithms,
-        )
+        )?;
+        if cert.as_ref() == self.own_server_cert.as_ref() {
+            if let Some((addr, self_addresses)) = &self.self_connection {
+                let mut self_addresses = self_addresses.lock();
+                if self_addresses.len() < Self::MAX_CONFIRMED_SELF_ADDRS {
+                    let _inserted: bool = self_addresses.insert(*addr);
+                }
+            }
+            tracing::debug!("refusing self-connection");
+            return Err(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::ApplicationVerificationFailure,
+            ));
+        }
+        Ok(signature_valid)
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {

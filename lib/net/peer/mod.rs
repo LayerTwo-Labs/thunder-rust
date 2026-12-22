@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::SocketAddr,
     num::NonZeroUsize,
     sync::{
@@ -130,6 +130,8 @@ pub struct PeerResponseItem {
 #[must_use]
 #[derive(Debug)]
 pub enum Info {
+    /// QUIC transport connection established.
+    Connected,
     Error {
         err: ConnectionError,
         resolved_peer_addr: ResolvedPeerAddress,
@@ -558,7 +560,7 @@ pub struct ConnectionHandle {
     pub(in crate::net) id: ConnectionId,
     /// Push messages from connection task / net task / node
     pub internal_message_tx: mpsc::UnboundedSender<InternalMessage>,
-    pub(in crate::net) known_peer: Option<CanonicalPeerAddress>,
+    pub(in crate::net) known_aliases: HashSet<CanonicalPeerAddress>,
     /// Atomic representation of [`ConnectionStage`]
     pub(in crate::net) stage: Arc<AtomicConnectionStage>,
     task: JoinHandle<()>,
@@ -588,6 +590,30 @@ impl ConnectionHandle {
         match self.direction {
             ConnectionDirection::Inbound => false,
             ConnectionDirection::Outbound { .. } => true,
+        }
+    }
+
+    pub(in crate::net) fn is_discovered_outbound(&self) -> bool {
+        match self.direction {
+            ConnectionDirection::Inbound
+            | ConnectionDirection::Outbound {
+                source: DialSource::Known(_),
+            } => false,
+            ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => true,
+        }
+    }
+
+    pub(in crate::net) fn is_known_outbound(&self) -> bool {
+        match self.direction {
+            ConnectionDirection::Inbound
+            | ConnectionDirection::Outbound {
+                source: DialSource::Discovered,
+            } => false,
+            ConnectionDirection::Outbound {
+                source: DialSource::Known(_),
+            } => true,
         }
     }
 
@@ -668,7 +694,7 @@ pub(in crate::net) fn handle(
         direction: ConnectionDirection::Inbound,
         id,
         internal_message_tx,
-        known_peer: None,
+        known_aliases: HashSet::new(),
         stage,
         task,
     };
@@ -680,6 +706,7 @@ pub(in crate::net) fn connect(
     connecting: quinn::Connecting,
     ctxt: ConnectionContext,
     source: DialSource,
+    mut known_aliases: HashSet<CanonicalPeerAddress>,
     rng: ChaCha20Rng,
 ) -> (ConnectionHandle, mpsc::UnboundedReceiver<Info>) {
     let stage =
@@ -697,6 +724,9 @@ pub(in crate::net) fn connect(
                     .await?;
             let _prev: ConnectionStage =
                 stage.upgrade(ConnectionStage::Connected);
+            info_tx
+                .unbounded_send(Info::Connected)
+                .map_err(|_| ConnectionError::SendInfo)?;
 
             let connection_task = ConnectionTask {
                 connection,
@@ -724,15 +754,17 @@ pub(in crate::net) fn connect(
             )
         }
     });
-    let known_peer = match &source {
-        DialSource::Discovered => None,
-        DialSource::Known(peer_addr) => Some(peer_addr.clone()),
-    };
+    match &source {
+        DialSource::Discovered => {}
+        DialSource::Known(peer_addr) => {
+            let _: bool = known_aliases.insert(peer_addr.clone());
+        }
+    }
     let connection_handle = ConnectionHandle {
         direction: ConnectionDirection::Outbound { source },
         id,
         internal_message_tx,
-        known_peer,
+        known_aliases,
         stage,
         task,
     };

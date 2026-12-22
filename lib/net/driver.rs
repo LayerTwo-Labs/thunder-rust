@@ -18,7 +18,7 @@ use crate::{
         CanonicalPeerAddress, CanonicalSocketAddr, ConnectionKey,
         MAX_CONCURRENT_HANDSHAKES, Net, PeerRequest, PeerResponse,
         RemovedInvalidPeer,
-        dialer::{Dialer, DialerEvent},
+        dialer::{ConnectResultTx, Dialer, DialerEvent},
         error, peer, peer_message,
     },
     types::{
@@ -56,10 +56,13 @@ pub(in crate::net) enum DriverCommand {
     ConnectRequested {
         peer_addr: CanonicalPeerAddress,
         resolved_addr: ResolvedPeerAddress,
+        result_tx: ConnectResultTx,
     },
     Forgotten(CanonicalPeerAddress),
     InvalidPeer(RemovedInvalidPeer),
     ManualDisconnect {
+        key: ConnectionKey,
+        known_aliases: HashSet<CanonicalPeerAddress>,
         was_outbound: bool,
     },
 }
@@ -132,11 +135,12 @@ impl DriverState {
     ) -> Result<Option<Event>, error::FatalError> {
         tracing::warn!(%key, ?request, ?response, "Invalid response from peer");
         if let Some(RemovedInvalidPeer {
-            peer_addr,
+            known_aliases,
             was_outbound,
         }) = self.net.remove_invalid_peer(&self.env, key)?
         {
-            let () = self.dialer.on_invalid_peer(peer_addr, was_outbound)?;
+            let () =
+                self.dialer.on_invalid_peer(known_aliases, was_outbound)?;
         }
         Ok(None)
     }
@@ -225,6 +229,10 @@ impl DriverState {
     ) -> Result<Option<Event>, error::FatalError> {
         tracing::trace!(%key, ?peer_info, "driver item: received peer info");
         match peer_info {
+            peer::Info::Connected => {
+                let () = self.dialer.on_peer_connected(key);
+                Ok(None)
+            }
             peer::Info::Error {
                 err,
                 resolved_peer_addr,
@@ -303,25 +311,35 @@ impl DriverState {
                     DriverCommand::ConnectRequested {
                         peer_addr,
                         resolved_addr,
+                        result_tx,
                     } => {
-                        let () = self
-                            .dialer
-                            .on_connect_requested(peer_addr, resolved_addr)?;
+                        let () = self.dialer.on_connect_requested(
+                            peer_addr,
+                            resolved_addr,
+                            result_tx,
+                        )?;
                     }
                     DriverCommand::Forgotten(peer_addr) => {
                         let () = self.dialer.on_peer_forgotten(peer_addr);
                     }
                     DriverCommand::InvalidPeer(RemovedInvalidPeer {
-                        peer_addr,
+                        known_aliases,
                         was_outbound,
                     }) => {
                         let () = self
                             .dialer
-                            .on_invalid_peer(peer_addr, was_outbound)?;
+                            .on_invalid_peer(known_aliases, was_outbound)?;
                     }
-                    DriverCommand::ManualDisconnect { was_outbound } => {
-                        let () =
-                            self.dialer.on_manual_disconnect(was_outbound)?;
+                    DriverCommand::ManualDisconnect {
+                        key,
+                        known_aliases,
+                        was_outbound,
+                    } => {
+                        let () = self.dialer.on_manual_disconnect(
+                            key,
+                            known_aliases,
+                            was_outbound,
+                        )?;
                     }
                 }
                 Ok(None)

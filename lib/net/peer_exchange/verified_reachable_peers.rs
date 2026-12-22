@@ -51,7 +51,7 @@ impl UnixTimestampSecs {
 /// Persistent LMDB store of peer addresses verified reachable via peer
 /// exchange (outbound connect + accepted initial heartbeat), bounded to
 /// [`Self::MAX_PEERS`] total entries and [`Self::MAX_PER_NETGROUP`] per
-/// non-loopback [`NetGroup`], evicted by oldest last-reachable time.
+/// non-loopback [`NetGroup`], evicted by oldest last-success time.
 #[derive(Clone)]
 #[repr(transparent)]
 pub(in crate::net) struct VerifiedReachablePeers(
@@ -77,29 +77,45 @@ impl VerifiedReachablePeers {
         &self,
         rwtxn: &mut RwTxn,
         addr: CanonicalSocketAddr,
-        last_reachable_at: UnixTimestampSecs,
+        last_success_at: UnixTimestampSecs,
     ) -> Result<(), DbError> {
-        self.0.put(rwtxn, &addr, &last_reachable_at)?;
+        self.0.put(rwtxn, &addr, &last_success_at)?;
         if let Some(group) = NetGroup::from_addr(addr) {
-            let mut group_entries = Vec::new();
+            let mut other_group_entries = Vec::new();
             {
                 let mut iter = self.0.iter(rwtxn)?;
                 while let Some((peer_addr, timestamp)) = iter.next()? {
-                    if NetGroup::from_addr(peer_addr) == Some(group) {
-                        group_entries.push((peer_addr, timestamp));
+                    if peer_addr != addr
+                        && NetGroup::from_addr(peer_addr) == Some(group)
+                    {
+                        other_group_entries.push((peer_addr, timestamp));
                     }
                 }
             }
-            group_entries.sort_by_key(|(_, timestamp)| *timestamp);
-            let excess =
-                group_entries.len().saturating_sub(Self::MAX_PER_NETGROUP);
-            for (peer_addr, _) in group_entries.into_iter().take(excess) {
+            other_group_entries.sort_by_key(|(_, timestamp)| *timestamp);
+            let excess = other_group_entries
+                .len()
+                .saturating_add(1)
+                .saturating_sub(Self::MAX_PER_NETGROUP);
+            for (peer_addr, _) in other_group_entries.into_iter().take(excess) {
                 let _: bool = self.0.delete(rwtxn, &peer_addr)?;
             }
         }
         while self.0.len(rwtxn)? > Self::MAX_PEERS {
-            let oldest =
-                self.0.iter(rwtxn)?.min_by_key(|(_, time)| Ok(*time))?;
+            let mut oldest: Option<(CanonicalSocketAddr, UnixTimestampSecs)> =
+                None;
+            let mut iter = self.0.iter(rwtxn)?;
+            while let Some((peer_addr, timestamp)) = iter.next()? {
+                if peer_addr == addr {
+                    continue;
+                }
+                if oldest.is_none_or(|(_, oldest_timestamp)| {
+                    timestamp < oldest_timestamp
+                }) {
+                    oldest = Some((peer_addr, timestamp));
+                }
+            }
+            drop(iter);
             if let Some((oldest_addr, _)) = oldest {
                 let _: bool = self.0.delete(rwtxn, &oldest_addr)?;
             } else {

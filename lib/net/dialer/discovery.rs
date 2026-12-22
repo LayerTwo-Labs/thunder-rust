@@ -33,7 +33,6 @@ impl Dialer {
         &mut self,
         candidates: &mut std::vec::IntoIter<CanonicalSocketAddr>,
         budget: usize,
-        reserved_outbound_slots: usize,
         now: Instant,
     ) -> Result<DialBatchOutcome, error::FatalError> {
         let mut dialed = 0;
@@ -43,19 +42,17 @@ impl Dialer {
             };
             match self
                 .net
-                .try_dial_discovered_peer(
-                    self.env.clone(),
-                    addr,
-                    reserved_outbound_slots,
-                    now,
-                )
+                .try_dial_discovered_peer(self.env.clone(), addr, now)
                 .into_nested()
             {
                 Ok(Ok(DialOutcome::Started)) => {
                     tracing::debug!(%addr, "dialing discovered peer");
                     dialed += 1;
                 }
-                Ok(Ok(DialOutcome::DuplicateNetGroup)) => {}
+                Ok(Ok(
+                    DialOutcome::DuplicateNetGroup
+                    | DialOutcome::ReconnectBlocked,
+                )) => {}
                 Ok(Ok(
                     DialOutcome::ConcurrentDialLimitReached
                     | DialOutcome::OutboundSlotsFull,
@@ -77,6 +74,7 @@ impl Dialer {
                         error::JfyiDialPeer::AlreadyConnected(_)
                         | error::JfyiDialPeer::InvalidRemoteAddress(_)
                         | error::JfyiDialPeer::InvalidServerName(_)
+                        | error::JfyiDialPeer::ReconnectBlocked
                         | error::JfyiDialPeer::UnspecifiedPeerIp(_) => {}
                     }
                 }
@@ -137,7 +135,8 @@ impl Dialer {
                 let canonical = exchangeable.addr();
                 let duplicate_netgroup = NetGroup::from_addr(canonical)
                     .is_some_and(|group| outbound_netgroups.contains(&group));
-                if duplicate_netgroup
+                if self.net.reconnect_blocked_addrs.read().contains(&canonical)
+                    || duplicate_netgroup
                     || self.is_pending_dial(canonical)
                     || self
                         .net
@@ -165,13 +164,10 @@ impl Dialer {
         &mut self,
         now: Instant,
     ) -> Result<(), error::FatalError> {
-        let reserved_outbound_slots = self.reserved_outbound_slots();
         let dial_budget = {
             let active_peers_read = self.net.active_peers.read();
-            let available = Net::available_outbound_slots(
-                &active_peers_read,
-                reserved_outbound_slots,
-            );
+            let available =
+                Net::available_discovered_outbound_slots(&active_peers_read);
             let connecting_budget = MAX_CONCURRENT_DISCOVERED_DIALS
                 .saturating_sub(Net::in_flight_discovered_dials(
                     &active_peers_read,
@@ -198,7 +194,6 @@ impl Dialer {
         let mut dialed = match self.dial_discovered_candidates(
             &mut verified_reachable_iter,
             verified_reachable_budget,
-            reserved_outbound_slots,
             now,
         )? {
             DialBatchOutcome::CapacityReached => return Ok(()),
@@ -210,7 +205,6 @@ impl Dialer {
         match self.dial_discovered_candidates(
             &mut untried_iter,
             dial_budget.saturating_sub(dialed),
-            reserved_outbound_slots,
             now,
         )? {
             DialBatchOutcome::CapacityReached => return Ok(()),
@@ -224,7 +218,6 @@ impl Dialer {
         let _outcome: DialBatchOutcome = self.dial_discovered_candidates(
             &mut verified_reachable_iter,
             dial_budget.saturating_sub(dialed),
-            reserved_outbound_slots,
             now,
         )?;
         Ok(())
@@ -252,17 +245,34 @@ impl Dialer {
     pub(in crate::net::dialer) fn handle_discovered_disconnect(
         &mut self,
         addr: CanonicalSocketAddr,
+        mut known_aliases: HashSet<CanonicalPeerAddress>,
         initial_heartbeat_accepted: bool,
         may_reconnect: bool,
         now: Instant,
     ) -> Result<(), error::FatalError> {
-        let peer_addr = CanonicalPeerAddress::from(addr);
-        if self.is_known_peer(&peer_addr)? {
+        let canonical_peer_addr = CanonicalPeerAddress::from(addr);
+        if known_aliases.is_empty()
+            && self.is_known_peer(&canonical_peer_addr)?
+        {
+            let _: bool = known_aliases.insert(canonical_peer_addr.clone());
+        }
+        if !known_aliases.is_empty() {
             if !may_reconnect {
                 let () = self.net.forget_discovered_peer(&self.env, addr)?;
-                let () = self.clear_retry_state(&peer_addr);
-            } else {
-                let () = self.schedule_known_retry(peer_addr, now)?;
+                for peer_addr in &known_aliases {
+                    let () = self.clear_retry_state(peer_addr);
+                    let _: bool = self
+                        .net
+                        .reconnect_blocked_peers
+                        .write()
+                        .insert(peer_addr.clone());
+                }
+            } else if let Some(peer_addr) = Self::preferred_reconnect_address(
+                &canonical_peer_addr,
+                &known_aliases,
+            ) {
+                let () =
+                    self.schedule_known_retry(peer_addr, known_aliases, now)?;
             }
         } else if !may_reconnect {
             let () = self.net.forget_discovered_peer(&self.env, addr)?;
