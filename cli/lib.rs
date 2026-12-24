@@ -130,6 +130,8 @@ pub enum Command {
     },
     /// Get the height of the latest failed withdrawal bundle
     LatestFailedWithdrawalBundleHeight,
+    /// List the withdrawal bundles this sidechain built, oldest first
+    ListWithdrawalBundles,
     /// List peers
     ListPeers,
     /// List all UTXOs
@@ -338,6 +340,10 @@ where
             let height =
                 rpc_client.latest_failed_withdrawal_bundle_height().await?;
             serde_json::to_string_pretty(&height)?
+        }
+        Command::ListWithdrawalBundles => {
+            let bundles = rpc_client.list_withdrawal_bundles().await?;
+            serde_json::to_string_pretty(&bundles)?
         }
         Command::ListPeers => {
             let peers = rpc_client.list_peers().await?;
