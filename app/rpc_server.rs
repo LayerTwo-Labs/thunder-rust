@@ -315,6 +315,12 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
         Ok(Some(response))
     }
 
+    async fn list_withdrawal_bundles(
+        &self,
+    ) -> RpcResult<Vec<thunder::types::state::KnownWithdrawalBundle>> {
+        self.app.node.known_withdrawal_bundles().map_err(custom_err)
+    }
+
     async fn getblockcount(&self) -> RpcResult<u32> {
         let height = self.app.node.try_get_height().map_err(custom_err)?;
         let block_count = height.map_or(0, |height| height + 1);

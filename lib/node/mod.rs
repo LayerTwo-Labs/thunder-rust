@@ -27,7 +27,7 @@ use crate::{
         authorization::{BatchVerificationContext, rand_core::CryptoRng},
         net::{Peer, PeerAddress, ResolvedPeerAddress},
         proto::{self, mainchain},
-        state::WithdrawalBundleInfo,
+        state::{KnownWithdrawalBundle, WithdrawalBundleInfo},
     },
     util::{ErrorChain, Watchable},
 };
@@ -696,6 +696,18 @@ where
             .state
             .try_get_withdrawal_bundle(&rotxn, m6id)
             .map_err(state::Error::from)?;
+        Ok(res)
+    }
+
+    /// The withdrawal bundles this sidechain built, oldest first.
+    pub fn known_withdrawal_bundles(
+        &self,
+    ) -> Result<Vec<KnownWithdrawalBundle>, Error> {
+        let rotxn = self.env.read_txn().map_err(EnvError::from)?;
+        let res = self
+            .state
+            .known_withdrawal_bundles(&rotxn)
+            .map_err(DbError::from)?;
         Ok(res)
     }
 
