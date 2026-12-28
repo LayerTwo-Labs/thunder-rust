@@ -56,7 +56,12 @@ jobs:
       
       - name: Clippy
         run: cargo clippy --all-targets --all-features
-      
+
+      - name: Check thunder_types for wasm32
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check -p thunder_types --target wasm32-unknown-unknown
+
       - name: Check changed files
         id: changed-files
         if: github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.cargo_deny_check == 'auto')
