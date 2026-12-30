@@ -50,17 +50,6 @@ jobs:
 
       - name: Rustfmt
         run: cargo fmt -- --check
-      
-      - name: Cargo check
-        run: cargo check --all-targets --all-features
-      
-      - name: Clippy
-        run: cargo clippy --all-targets --all-features
-
-      - name: Check thunder_types for wasm32
-        run: |
-          rustup target add wasm32-unknown-unknown
-          cargo check -p thunder_types --target wasm32-unknown-unknown
 
       - name: Check changed files
         id: changed-files
@@ -79,6 +68,17 @@ jobs:
           (github.event_name == 'workflow_dispatch' && inputs.cargo_deny_check == 'force-run') ||
           (github.event_name == 'workflow_dispatch' && inputs.cargo_deny_check == 'auto' && (steps.changed-files.outputs.cargo_lock == 'true' || steps.changed-files.outputs.deny_toml == 'true'))
         uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: Cargo check
+        run: cargo check --all-targets --all-features
+
+      - name: Check thunder_types for wasm32
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo check -p thunder_types --target wasm32-unknown-unknown
+
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features
 
   cache-electrs:
     name: Build electrs if not cached

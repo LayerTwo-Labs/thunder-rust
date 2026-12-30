@@ -6637,7 +6637,6 @@ dependencies = [
  "hyper-util",
  "jsonrpsee",
  "libtest-mimic",
- "rand 0.10.1",
  "rcgen",
  "reserve-port",
  "thiserror 2.0.19",
