@@ -6492,7 +6492,6 @@ dependencies = [
  "anyhow",
  "async-lock",
  "bincode",
- "bip32ish",
  "bitcoin",
  "blake3",
  "borsh",
@@ -6503,7 +6502,6 @@ dependencies = [
  "connectrpc",
  "connectrpc-build",
  "const-hex",
- "curve25519-dalek",
  "educe 0.6.0",
  "error-fatality",
  "fallible-iterator",
@@ -6656,6 +6654,7 @@ name = "thunder_types"
 version = "0.19.4"
 dependencies = [
  "anyhow",
+ "bip32ish",
  "bitcoin",
  "blake3",
  "borsh",

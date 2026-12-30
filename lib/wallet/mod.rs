@@ -3,7 +3,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use bip32ish::U31;
 use byteorder::{BigEndian, ByteOrder};
 use fallible_iterator::FallibleIterator as _;
 use futures::{Stream, StreamExt};
@@ -20,25 +19,20 @@ use crate::{
         Accumulator, Address, AmountOverflowError, AmountUnderflowError,
         AuthorizedTransaction, CoinbaseTxid, GetValue, InPoint, OutPoint,
         OutPointKey, Output, OutputContent, PointedOutput, SpentOutput,
-        THIS_SIDECHAIN, Transaction, UtreexoError, UtreexoNodeHash, VERSION,
-        Version,
+        Transaction, UtreexoError, UtreexoNodeHash, VERSION, Version,
         authorization::{
             Authorization, SigningKey, get_address, rand_core::CryptoRng,
         },
-        hash,
+        bip32, hash,
         transaction::outpoint::{COINBASE_MATURITY, DEPOSIT_MATURITY},
         wallet::Balance,
     },
     util::Watchable,
 };
 
-pub mod bip32;
-
 #[allow(clippy::duplicated_attributes)]
 #[derive(Debug, Error, Transitive)]
 #[transitive(
-    from(bip32::HardenedDeriveError, bip32::Error),
-    from(bip32::NonHardenedDeriveError, bip32::Error),
     from(db_error::Delete, DbError),
     from(db_error::Get, DbError),
     from(db_error::Put, DbError)
@@ -733,29 +727,8 @@ impl Wallet {
             .try_get(rotxn, &0)
             .map_err(DbError::from)?
             .ok_or(Error::NoSeed)?;
-        let mut xpriv = bip32::new_master_xpriv(seed);
-        // derive via path m/43'/1899'/0'/<SIDECHAIN_NUMBER>'/0'/index
-        // (m / bip43 purpose / eCash Token / purpose (0) / sidechain number /
-        // account / index)
-        {
-            xpriv = xpriv.derive_hardened(U31::new(43).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(1899).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-            xpriv = xpriv
-                .derive_hardened(U31::new(THIS_SIDECHAIN as u32).unwrap())?;
-            xpriv = xpriv.derive_hardened(U31::new(0).unwrap())?;
-            match bip32ish::ChildIndex::from(index) {
-                bip32ish::ChildIndex::Hardened { index } => {
-                    xpriv = xpriv.derive_hardened(index)?;
-                }
-                bip32ish::ChildIndex::NonHardened { index } => {
-                    xpriv = xpriv.derive_non_hardened(index)?;
-                }
-            }
-        }
-        let sk = SigningKey::from_scalar(xpriv.secret_scalar)
-            .expect("expected secret scalar to be non-zero");
-        Ok(sk)
+        let signing_key = bip32::derive_signing_key(seed, index)?;
+        Ok(signing_key)
     }
 }
 
