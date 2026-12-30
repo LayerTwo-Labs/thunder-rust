@@ -7,11 +7,11 @@ use std::{
 };
 
 use bitcoin::amount::CheckedSum;
+use connectrpc::client::SharedHttp2Connection;
 use fallible_iterator::{FallibleIterator, IteratorExt};
 use futures::Stream;
 use sneed::{DbError, Env, EnvError, RwTxnError};
 use tokio::sync::Mutex;
-use tonic::transport::Channel;
 
 use crate::{
     archive::{self, Archive},
@@ -124,7 +124,7 @@ struct TaskHandles {
 }
 
 #[derive(Clone)]
-pub struct Node<MainchainTransport = Channel> {
+pub struct Node<MainchainTransport = SharedHttp2Connection> {
     archive: Archive,
     batch_verification_ctxt: BatchVerificationContext,
     cusf_mainchain: mainchain::ValidatorClient<MainchainTransport>,
@@ -154,11 +154,8 @@ where
     where
         mainchain::ValidatorClient<MainchainTransport>: Clone,
         MainchainTransport: Send + 'static,
-        <MainchainTransport as tonic::client::GrpcService<
-            tonic::body::Body,
-        >>::Future: Send,
         R: CryptoRng,
-{
+    {
         let Config {
             datadir,
             bind_addr,

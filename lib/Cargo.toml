@@ -7,10 +7,9 @@ publish.workspace = true
 version.workspace = true
 
 [build-dependencies]
+connectrpc-build = { workspace = true }
 prost = { workspace = true }
-prost-build = { workspace = true }
 protox = { workspace = true }
-tonic-prost-build = { workspace = true }
 
 [dependencies]
 async-lock = { workspace = true }
@@ -19,8 +18,11 @@ bip32ish = { workspace = true }
 bitcoin = { workspace = true }
 blake3 = { workspace = true }
 borsh = { workspace = true }
+buffa = { workspace = true, features = ["json", "std"] }
+buffa-types = { workspace = true, features = ["json", "std"] }
 byteorder = { workspace = true }
 bytes = { workspace = true }
+connectrpc = { workspace = true, features = ["client", "json"] }
 const-hex = { workspace = true }
 curve25519-dalek = { workspace = true, features = ["group"] }
 educe = { workspace = true, features = ["Clone", "Debug"] }
@@ -34,8 +36,6 @@ hickory-resolver = { workspace = true, features = ["system-config", "tokio"] }
 jsonrpsee = { workspace = true }
 nonempty = { workspace = true, features = ["serialize"] }
 parking_lot = { workspace = true }
-prost = { workspace = true }
-prost-types = { workspace = true }
 quinn = { workspace = true }
 rand = { workspace = true, features = ["chacha"] }
 rayon = { workspace = true }
@@ -53,8 +53,6 @@ tiny-bip39 = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["join-map",  "rt"] }
-tonic = { workspace = true }
-tonic-prost = { workspace = true }
 tracing = { workspace = true }
 transitive = { workspace = true }
 url = { workspace = true }

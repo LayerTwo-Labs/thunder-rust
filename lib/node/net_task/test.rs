@@ -2,6 +2,7 @@ use std::{collections::HashSet, net::Ipv4Addr};
 
 use bitcoin::hashes::Hash as _;
 use error_fatality::Fatality as _;
+use jsonrpsee::client_transport::ws::Uri;
 
 use crate::{
     archive::side_tips::BmmCommitment,
@@ -25,9 +26,12 @@ fn an_invalid_best_side_tip_does_not_stop_the_net_task() -> anyhow::Result<()> {
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async {
         let temp_dir = temp_dir::TempDir::new()?;
-        let channel =
-            tonic::transport::Endpoint::from_static("http://127.0.0.1:1")
-                .connect_lazy();
+        let uri = Uri::from_static("http://127.0.0.1:1");
+        let transport =
+            connectrpc::client::Http2Connection::lazy_plaintext(uri.clone())
+                .shared(256);
+        let client_config = connectrpc::client::ClientConfig::new(uri)
+            .with_protocol(connectrpc::Protocol::Grpc);
         let (fatal_error_tx, _fatal_error_rx) =
             futures::channel::mpsc::unbounded();
         let node = Node::new(
@@ -39,7 +43,7 @@ fn an_invalid_best_side_tip_does_not_stop_the_net_task() -> anyhow::Result<()> {
                 add_peers: HashSet::new(),
                 server_names: HashSet::new(),
             },
-            ValidatorClient::new(channel),
+            ValidatorClient::new(transport, client_config),
             None,
             &mut rand::rng(),
             &runtime,

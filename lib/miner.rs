@@ -16,7 +16,8 @@ pub enum Error {
 }
 
 #[derive(Clone)]
-pub struct Miner<MainchainTransport = tonic::transport::Channel> {
+pub struct Miner<MainchainTransport = connectrpc::client::SharedHttp2Connection>
+{
     pub cusf_mainchain: mainchain::ValidatorClient<MainchainTransport>,
     pub cusf_mainchain_miner:
         Option<mainchain::MiningClient<MainchainTransport>>,

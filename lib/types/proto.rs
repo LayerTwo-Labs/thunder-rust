@@ -1,49 +1,88 @@
 //! Protobuf types
 
+use buffa_types::google::protobuf::{
+    BytesValue, StringValue, UInt32Value, UInt64Value,
+};
 use thiserror::Error;
 
 /// Convenience trait to avoid writing out a lengthy trait bound.
-///
-/// The associated types exist only to restate the bounds on
-/// `GrpcService`'s associated types as bounds on `Transport`'s own associated
-/// types, so that `T: Transport` alone implies all of them. Blanket-implemented
-/// for every type satisfying those bounds.
 pub trait Transport:
-    tonic::client::GrpcService<
-        tonic::body::Body,
-        Error = <Self as Transport>::TransportError,
-        ResponseBody = <Self as Transport>::TransportResponseBody,
+    connectrpc::client::ClientTransport<
+        Error = <Self as Transport>::Error,
+        ResponseBody = <Self as Transport>::ResponseBody,
     >
 {
-    type TransportError: Into<tonic::codegen::StdError>;
+    type Error;
 
-    type TransportResponseBody: tonic::codegen::Body<
-            Data = tonic::codegen::Bytes,
-            Error = <Self as Transport>::TransportBodyError,
+    type ResponseBody: connectrpc::http_body::Body<
+            Data = bytes::Bytes,
+            Error = <Self as Transport>::ResponseBodyError,
         > + Send
-        + 'static;
+        + Unpin;
 
-    type TransportBodyError: Into<tonic::codegen::StdError> + Send;
+    type ResponseBodyError: std::error::Error + Send;
 }
 
 impl<T> Transport for T
 where
-    T: tonic::client::GrpcService<tonic::body::Body>,
-    T::Error: Into<tonic::codegen::StdError>,
-    T::ResponseBody:
-        tonic::codegen::Body<Data = tonic::codegen::Bytes> + Send + 'static,
-    <T::ResponseBody as tonic::codegen::Body>::Error:
-        Into<tonic::codegen::StdError> + Send,
+    T: connectrpc::client::ClientTransport,
+    T::ResponseBody: Send + Unpin,
+    <T::ResponseBody as connectrpc::http_body::Body>::Error:
+        std::error::Error + Send,
 {
-    type TransportError = T::Error;
-    type TransportResponseBody = T::ResponseBody;
-    type TransportBodyError = <T::ResponseBody as tonic::codegen::Body>::Error;
+    type Error = <T as connectrpc::client::ClientTransport>::Error;
+    type ResponseBody =
+        <T as connectrpc::client::ClientTransport>::ResponseBody;
+    type ResponseBodyError =
+        <T::ResponseBody as connectrpc::http_body::Body>::Error;
+}
+
+fn wrap_bytes<B>(
+    value: B,
+) -> buffa::MessageField<BytesValue, buffa::Inline<BytesValue>>
+where
+    B: Into<Vec<u8>>,
+{
+    buffa::MessageField::some(BytesValue {
+        value: value.into(),
+        ..Default::default()
+    })
+}
+
+fn wrap_string<S>(
+    value: S,
+) -> buffa::MessageField<StringValue, buffa::Inline<StringValue>>
+where
+    S: Into<String>,
+{
+    buffa::MessageField::some(StringValue {
+        value: value.into(),
+        ..Default::default()
+    })
+}
+
+fn wrap_u32(
+    value: u32,
+) -> buffa::MessageField<UInt32Value, buffa::Inline<UInt32Value>> {
+    buffa::MessageField::some(UInt32Value {
+        value,
+        ..Default::default()
+    })
+}
+
+fn wrap_u64(
+    value: u64,
+) -> buffa::MessageField<UInt64Value, buffa::Inline<UInt64Value>> {
+    buffa::MessageField::some(UInt64Value {
+        value,
+        ..Default::default()
+    })
 }
 
 #[derive(Debug, Error)]
 pub enum Error {
     #[error(transparent)]
-    Grpc(Box<tonic::Status>),
+    Grpc(Box<connectrpc::ConnectError>),
     #[error(
         "Invalid enum variant in field `{field_name}` of message `{message_name}`: `{variant_name}`"
     )]
@@ -89,22 +128,22 @@ impl Error {
         variant_name: &str,
     ) -> Self
     where
-        Message: prost::Name,
+        Message: buffa::MessageName,
     {
         Self::InvalidEnumVariant {
             field_name: field_name.to_owned(),
-            message_name: Message::full_name(),
+            message_name: Message::FULL_NAME.to_owned(),
             variant_name: variant_name.to_owned(),
         }
     }
 
     pub fn invalid_field_value<Message>(field_name: &str, value: &str) -> Self
     where
-        Message: prost::Name,
+        Message: buffa::MessageName,
     {
         Self::InvalidFieldValue {
             field_name: field_name.to_owned(),
-            message_name: Message::full_name(),
+            message_name: Message::FULL_NAME.to_owned(),
             value: value.to_owned(),
         }
     }
@@ -114,35 +153,40 @@ impl Error {
         value: &str,
     ) -> Self
     where
-        Message: prost::Name,
+        Message: buffa::MessageName,
     {
         Self::InvalidRepeatedValue {
             field_name: field_name.to_owned(),
-            message_name: Message::full_name(),
+            message_name: Message::FULL_NAME.to_owned(),
             value: value.to_owned(),
         }
     }
 
     pub fn missing_field<Message>(field_name: &str) -> Self
     where
-        Message: prost::Name,
+        Message: buffa::MessageName,
     {
         Self::MissingField {
             field_name: field_name.to_owned(),
-            message_name: Message::full_name(),
+            message_name: Message::FULL_NAME.to_owned(),
         }
     }
 }
 
-impl From<tonic::Status> for Error {
-    fn from(err: tonic::Status) -> Self {
+impl From<connectrpc::ConnectError> for Error {
+    fn from(err: connectrpc::ConnectError) -> Self {
         Self::Grpc(Box::new(err))
     }
 }
 
+#[allow(clippy::wildcard_imports)]
+pub mod generated {
+    connectrpc::include_generated!("connectrpc_generated.rs");
+}
+
 pub mod common {
     pub mod generated {
-        tonic::include_proto!("cusf.common.v1");
+        pub use crate::types::proto::generated::cusf::common::v1::*;
     }
 
     pub use generated::{ConsensusHex, Hex, ReverseHex};
@@ -153,30 +197,20 @@ pub mod common {
             field_name: &str,
         ) -> Result<T, super::Error>
         where
-            Message: prost::Name,
+            Message: buffa::MessageName,
             T: bitcoin::consensus::Decodable,
         {
             let Self { hex } = self;
             let hex = hex
-                .as_ref()
+                .as_option()
                 .ok_or_else(|| super::Error::missing_field::<Self>("hex"))?;
-            bitcoin::consensus::encode::deserialize_hex(hex).map_err(|_err| {
-                super::Error::invalid_field_value::<Message>(field_name, hex)
-            })
-        }
-
-        /// Variant of [`Self::decode`] that returns a `tonic::Status` error
-        pub fn decode_tonic<Message, T>(
-            self,
-            field_name: &str,
-        ) -> Result<T, Box<tonic::Status>>
-        where
-            Message: prost::Name,
-            T: bitcoin::consensus::Decodable,
-        {
-            self.decode::<Message, _>(field_name).map_err(|err| {
-                Box::new(tonic::Status::from_error(Box::new(err)))
-            })
+            bitcoin::consensus::encode::deserialize_hex(&hex.value).map_err(
+                |_err| {
+                    super::Error::invalid_field_value::<Message>(
+                        field_name, &hex.value,
+                    )
+                },
+            )
         }
 
         pub fn encode<T>(value: &T) -> Self
@@ -184,7 +218,9 @@ pub mod common {
             T: bitcoin::consensus::Encodable,
         {
             let hex = bitcoin::consensus::encode::serialize_hex(value);
-            Self { hex: Some(hex) }
+            Self {
+                hex: super::wrap_string(hex),
+            }
         }
     }
 
@@ -194,11 +230,13 @@ pub mod common {
             field_name: &str,
         ) -> Result<Vec<u8>, super::Error>
         where
-            Message: prost::Name,
+            Message: buffa::MessageName,
         {
-            let Self { hex } = self;
-            let hex =
-                hex.ok_or_else(|| super::Error::missing_field::<Self>("hex"))?;
+            let hex = self
+                .hex
+                .into_option()
+                .ok_or_else(|| super::Error::missing_field::<Self>("hex"))?
+                .value;
             const_hex::decode(&hex).map_err(|_err| {
                 super::Error::invalid_field_value::<Message>(field_name, &hex)
             })
@@ -209,12 +247,14 @@ pub mod common {
             field_name: &str,
         ) -> Result<T, super::Error>
         where
-            Message: prost::Name,
+            Message: buffa::MessageName,
             T: borsh::BorshDeserialize,
         {
-            let Self { hex } = self;
-            let hex =
-                hex.ok_or_else(|| super::Error::missing_field::<Self>("hex"))?;
+            let hex = self
+                .hex
+                .into_option()
+                .ok_or_else(|| super::Error::missing_field::<Self>("hex"))?
+                .value;
             let bytes = const_hex::decode(&hex).map_err(|_err| {
                 super::Error::invalid_field_value::<Message>(field_name, &hex)
             })?;
@@ -228,7 +268,9 @@ pub mod common {
             T: const_hex::ToHexExt,
         {
             let hex = value.encode_hex();
-            Self { hex: Some(hex) }
+            Self {
+                hex: super::wrap_string(hex),
+            }
         }
     }
 
@@ -238,33 +280,23 @@ pub mod common {
             field_name: &str,
         ) -> Result<T, super::Error>
         where
-            Message: prost::Name,
+            Message: buffa::MessageName,
             T: bitcoin::consensus::Decodable,
         {
             let Self { hex } = self;
             let hex = hex
-                .as_ref()
+                .as_option()
                 .ok_or_else(|| super::Error::missing_field::<Self>("hex"))?;
-            let mut bytes = const_hex::decode(hex).map_err(|_| {
-                super::Error::invalid_field_value::<Message>(field_name, hex)
+            let mut bytes = const_hex::decode(&hex.value).map_err(|_| {
+                super::Error::invalid_field_value::<Message>(
+                    field_name, &hex.value,
+                )
             })?;
             bytes.reverse();
             bitcoin::consensus::deserialize(&bytes).map_err(|_err| {
-                super::Error::invalid_field_value::<Message>(field_name, hex)
-            })
-        }
-
-        /// Variant of [`Self::decode`] that returns a `tonic::Status` error
-        pub fn decode_tonic<Message, T>(
-            self,
-            field_name: &str,
-        ) -> Result<T, Box<tonic::Status>>
-        where
-            Message: prost::Name,
-            T: bitcoin::consensus::Decodable,
-        {
-            self.decode::<Message, _>(field_name).map_err(|err| {
-                Box::new(tonic::Status::from_error(Box::new(err)))
+                super::Error::invalid_field_value::<Message>(
+                    field_name, &hex.value,
+                )
             })
         }
 
@@ -275,7 +307,7 @@ pub mod common {
             let mut bytes = bitcoin::consensus::encode::serialize(value);
             bytes.reverse();
             Self {
-                hex: Some(const_hex::encode(bytes)),
+                hex: super::wrap_string(const_hex::encode(bytes)),
             }
         }
     }
@@ -297,7 +329,7 @@ pub mod mainchain {
     use crate::types::{M6id, Output, OutputContent, THIS_SIDECHAIN};
 
     pub mod generated {
-        tonic::include_proto!("cusf.mainchain.v1");
+        pub use crate::types::proto::generated::cusf::mainchain::v1::*;
     }
 
     impl generated::Network {
@@ -306,19 +338,19 @@ pub mod mainchain {
             field_name: &str,
         ) -> Result<bitcoin::Network, super::Error>
         where
-            Message: prost::Name,
+            Message: buffa::MessageName,
         {
             match self {
                 unknown @ Self::Unknown => {
                     Err(super::Error::invalid_enum_variant::<Message>(
                         field_name,
-                        unknown.as_str_name(),
+                        buffa::Enumeration::proto_name(&unknown),
                     ))
                 }
                 unspecified @ Self::Unspecified => {
                     Err(super::Error::invalid_enum_variant::<Message>(
                         field_name,
-                        unspecified.as_str_name(),
+                        buffa::Enumeration::proto_name(&unspecified),
                     ))
                 }
                 Self::Mainnet => Ok(bitcoin::Network::Bitcoin),
@@ -367,7 +399,7 @@ pub mod mainchain {
             let generated::get_bmm_h_star_commitment_response::OptionalCommitment {
                 commitment,
             } = commitment;
-            let Some(commitment) = commitment else {
+            let Some(commitment) = commitment.into_option() else {
                 return Ok(None);
             };
             commitment.decode::<generated::get_bmm_h_star_commitment_response::OptionalCommitment, _>("commitment")
@@ -387,7 +419,7 @@ pub mod mainchain {
                 commitment,
                 ancestor_commitments,
             } = commitment;
-            let commitment = commitment.map(|commitment|
+            let commitment = commitment.into_option().map(|commitment|
                 commitment.decode::<generated::get_bmm_h_star_commitment_response::Commitment, _>("commitment")
                 .map(crate::types::BlockHash)
             ).transpose()?;
@@ -415,9 +447,9 @@ pub mod mainchain {
         ) -> Result<Self, Self::Error> {
             use generated::get_bmm_h_star_commitment_response as resp;
             match res {
-                resp::Result::BlockNotFound(err) => Ok(Err(err.try_into()?)),
+                resp::Result::BlockNotFound(err) => Ok(Err((*err).try_into()?)),
                 resp::Result::Commitment(commitment) => {
-                    commitment.try_into().map(Ok)
+                    (*commitment).try_into().map(Ok)
                 }
             }
         }
@@ -435,9 +467,11 @@ pub mod mainchain {
                     super::Error::missing_field::<generated::OutPoint>("txid")
                 })?
                 .decode::<generated::OutPoint, _>("txid")?;
-            let vout = vout.ok_or_else(|| {
-                super::Error::missing_field::<generated::OutPoint>("vout")
-            })?;
+            let vout = vout
+                .ok_or_else(|| {
+                    super::Error::missing_field::<generated::OutPoint>("vout")
+                })?
+                .value;
             Ok(Self { txid, vout })
         }
     }
@@ -496,7 +530,9 @@ pub mod mainchain {
                         "value_sats",
                     )
                 })
-                .map(bitcoin::Amount::from_sat)?;
+                .map(|value_sats| {
+                    bitcoin::Amount::from_sat(value_sats.value)
+                })?;
             Ok(Self {
                 address,
                 content: OutputContent::Value(value),
@@ -534,21 +570,19 @@ pub mod mainchain {
                 outpoint,
                 output,
             } = deposit;
-            let sequence_number = sequence_number.ok_or_else(|| {
-                super::Error::missing_field::<generated::Deposit>(
-                    "sequence_number",
-                )
+            let sequence_number = sequence_number
+                .ok_or_else(|| {
+                    super::Error::missing_field::<generated::Deposit>(
+                        "sequence_number",
+                    )
+                })?
+                .value;
+            let outpoint = outpoint.ok_or_else(|| {
+                super::Error::missing_field::<generated::Deposit>("outpoint")
             })?;
-            let Some(outpoint) = outpoint else {
-                return Err(super::Error::missing_field::<generated::Deposit>(
-                    "outpoint",
-                ));
-            };
-            let Some(output) = output else {
-                return Err(super::Error::missing_field::<generated::Deposit>(
-                    "output",
-                ));
-            };
+            let output = output.ok_or_else(|| {
+                super::Error::missing_field::<generated::Deposit>("output")
+            })?;
             Ok(Self {
                 tx_index: sequence_number,
                 outpoint: outpoint.try_into()?,
@@ -563,16 +597,11 @@ pub mod mainchain {
         fn from(
             event: generated::withdrawal_bundle_event::event::Event,
         ) -> Self {
-            use generated::withdrawal_bundle_event::event::{
-                Event, Failed, Submitted, Succeeded,
-            };
+            use generated::withdrawal_bundle_event::event::Event;
             match event {
-                Event::Failed(Failed {}) => Self::Failed,
-                Event::Submitted(Submitted {}) => Self::Submitted,
-                Event::Succeeded(Succeeded {
-                    sequence_number: _,
-                    transaction: _,
-                }) => Self::Confirmed,
+                Event::Failed(_) => Self::Failed,
+                Event::Submitted(_) => Self::Submitted,
+                Event::Succeeded(_) => Self::Confirmed,
             }
         }
     }
@@ -645,11 +674,11 @@ pub mod mainchain {
             use generated::block_info::event::Event;
             match event {
                 Event::Deposit(deposit) => {
-                    Ok(BlockEvent::Deposit(deposit.try_into()?))
+                    Ok(BlockEvent::Deposit((*deposit).try_into()?))
                 }
-                Event::WithdrawalBundle(bundle_event) => {
-                    Ok(BlockEvent::WithdrawalBundle(bundle_event.try_into()?))
-                }
+                Event::WithdrawalBundle(bundle_event) => Ok(
+                    BlockEvent::WithdrawalBundle((*bundle_event).try_into()?),
+                ),
             }
         }
     }
@@ -713,6 +742,7 @@ pub mod mainchain {
                 events,
             } = block_info;
             let bmm_commitment = bmm_commitment
+                .into_option()
                 .map(|bmm_commitment| {
                     bmm_commitment
                         .decode::<generated::BlockInfo, _>("bmm_commitment")
@@ -744,7 +774,7 @@ pub mod mainchain {
                 block_info,
             } = info;
             let header_info = header_info
-                .as_ref()
+                .as_option()
                 .ok_or_else(|| {
                     Self::Error::missing_field::<Info>("header_info")
                 })?
@@ -857,21 +887,21 @@ pub mod mainchain {
                         block_header_info,
                         block_info
                     } = item;
-                        let Some(block_header_info) = block_header_info else {
-                            return Err(Error::missing_field::<generated::get_two_way_peg_data_response::ResponseItem>("block_header_info"));
-                        };
+                        let block_header_info = block_header_info.into_option().ok_or_else(||
+                            Error::missing_field::<generated::get_two_way_peg_data_response::ResponseItem>("block_header_info")
+                        )?;
                         let BlockHeaderInfo { block_hash, height, .. } =
                             (&block_header_info).try_into()?;
-                        let Some(block_info) = block_info else {
-                            return Err(Error::missing_field::<generated::get_two_way_peg_data_response::ResponseItem>("block_info"));
-                        };
+                        let block_info = block_info.into_option().ok_or_else(||
+                            Error::missing_field::<generated::get_two_way_peg_data_response::ResponseItem>("block_info")
+                        )?;
                         let block_info = BlockInfo {
                             height,
                             inner: block_info.try_into()?,
                         };
                         Ok((block_hash.get(), block_info))
                     })
-                    .collect::<Result<LinkedHashMap<_, _>, _>>()?;
+                    .collect::<Result<LinkedHashMap<_, _>, Error>>()?;
                 Ok(TwoWayPegData { block_info })
             }
         }
@@ -892,7 +922,7 @@ pub mod mainchain {
                 timestamp: _,
             } = header_info;
             let block_hash: BlockHash = block_hash
-                .as_ref()
+                .as_option()
                 .ok_or_else(|| {
                     super::Error::missing_field::<generated::BlockHeaderInfo>(
                         "block_hash",
@@ -909,7 +939,7 @@ pub mod mainchain {
                         )
                     })?;
             let prev_block_hash = prev_block_hash
-                .as_ref()
+                .as_option()
                 .ok_or_else(|| {
                     super::Error::missing_field::<generated::BlockHeaderInfo>(
                         "prev_block_hash",
@@ -917,7 +947,7 @@ pub mod mainchain {
                 })?
                 .decode::<generated::BlockHeaderInfo, _>("prev_block_hash")?;
             let work = work
-                .as_ref()
+                .as_option()
                 .ok_or_else(|| {
                     super::Error::missing_field::<generated::BlockHeaderInfo>(
                         "work",
@@ -957,17 +987,19 @@ pub mod mainchain {
                     let event::ConnectBlock {
                         header_info,
                         block_info,
-                    } = connect_block;
-                    let Some(header_info) = header_info else {
-                        return Err(super::Error::missing_field::<
-                            event::ConnectBlock,
-                        >("header_info"));
-                    };
-                    let Some(block_info) = block_info else {
-                        return Err(super::Error::missing_field::<
-                            event::ConnectBlock,
-                        >("block_info"));
-                    };
+                    } = *connect_block;
+                    let header_info =
+                        header_info.into_option().ok_or_else(|| {
+                            super::Error::missing_field::<event::ConnectBlock>(
+                                "header_info",
+                            )
+                        })?;
+                    let block_info =
+                        block_info.into_option().ok_or_else(|| {
+                            super::Error::missing_field::<event::ConnectBlock>(
+                                "block_info",
+                            )
+                        })?;
                     Ok(Self::ConnectBlock {
                         header_info: (&header_info).try_into()?,
                         block_info: block_info.try_into()?,
@@ -975,7 +1007,7 @@ pub mod mainchain {
                 }
                 event::Event::DisconnectBlock(disconnect_block) => {
                     let event::DisconnectBlock { block_hash } =
-                        disconnect_block;
+                        *disconnect_block;
                     let block_hash =
                         block_hash
                             .ok_or_else(|| {
@@ -1018,29 +1050,32 @@ pub mod mainchain {
             event: generated::SubscribeEventsResponse,
         ) -> Result<Self, Self::Error> {
             let generated::SubscribeEventsResponse { event } = event;
-            let Some(event) = event else {
-                return Err(super::Error::missing_field::<
-                    generated::SubscribeEventsResponse,
-                >("event"));
-            };
+            let event =
+                event.into_option().ok_or_else(|| {
+                    super::Error::missing_field::<
+                        generated::SubscribeEventsResponse,
+                    >("event")
+                })?;
             event.try_into()
         }
     }
 
     pub struct EventStream;
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     #[repr(transparent)]
     pub struct BlockProducerClient<T>(
-        pub generated::block_producer_service_client::BlockProducerServiceClient<T>,
+        pub generated::BlockProducerServiceClient<T>,
     );
 
     impl<T> BlockProducerClient<T>
     where
         T: super::Transport,
     {
-        pub fn new(inner: T) -> Self {
-            Self(generated::block_producer_service_client::BlockProducerServiceClient::<T>::new(inner))
+        pub fn new(inner: T, config: connectrpc::client::ClientConfig) -> Self {
+            Self(generated::BlockProducerServiceClient::<T>::new(
+                inner, config,
+            ))
         }
 
         /// Hand a withdrawal bundle to the block producer, which proposes it
@@ -1058,34 +1093,30 @@ pub mod mainchain {
             transaction: &Transaction,
         ) -> Result<(), super::Error> {
             let request = generated::ProposeWithdrawalBundleRequest {
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
-                transaction: Some(bitcoin::consensus::serialize(transaction)),
+                sidechain_id: super::wrap_u32(THIS_SIDECHAIN as u32),
+                transaction: super::wrap_bytes(bitcoin::consensus::serialize(
+                    transaction,
+                )),
             };
             let generated::ProposeWithdrawalBundleResponse {} = self
                 .0
                 .propose_withdrawal_bundle(request)
                 .await?
-                .into_inner();
+                .into_owned();
             Ok(())
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     #[repr(transparent)]
-    pub struct MiningClient<T>(
-        pub generated::mining_service_client::MiningServiceClient<T>,
-    );
+    pub struct MiningClient<T>(pub generated::MiningServiceClient<T>);
 
     impl<T> MiningClient<T>
     where
         T: super::Transport,
     {
-        pub fn new(inner: T) -> Self {
-            Self(
-                generated::mining_service_client::MiningServiceClient::<T>::new(
-                    inner,
-                ),
-            )
+        pub fn new(inner: T, config: connectrpc::client::ClientConfig) -> Self {
+            Self(generated::MiningServiceClient::<T>::new(inner, config))
         }
 
         pub async fn generate_to_address(
@@ -1094,32 +1125,31 @@ pub mod mainchain {
             address: &bitcoin::Address<bitcoin::address::NetworkUnchecked>,
         ) -> Result<(), super::Error> {
             let request = generated::GenerateToAddressRequest {
-                blocks: Some(blocks),
+                blocks: super::wrap_u32(blocks),
                 address: address.assume_checked_ref().to_string(),
             };
             let _resp: generated::GenerateToAddressResponse =
-                self.0.generate_to_address(request).await?.into_inner();
+                self.0.generate_to_address(request).await?.into_owned();
             Ok(())
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     #[repr(transparent)]
-    pub struct ValidatorClient<T>(
-        pub generated::validator_service_client::ValidatorServiceClient<T>,
-    );
+    pub struct ValidatorClient<T>(pub generated::ValidatorServiceClient<T>);
 
     impl<T> ValidatorClient<T>
     where
         T: super::Transport,
     {
-        pub fn new(inner: T) -> Self {
-            // 1GB
-            const MAX_DECODE_MESSAGE_SIZE: usize = 1024 * 1024 * 1024;
-            Self(generated::validator_service_client::ValidatorServiceClient::<T>::new(
-                inner,
-            ).max_decoding_message_size(MAX_DECODE_MESSAGE_SIZE)
-            )
+        pub fn new(inner: T, config: connectrpc::client::ClientConfig) -> Self {
+            // Keep the existing 1 GiB response allowance independent of
+            // Buffa's separate default element-memory budget.
+            const MAX_DECODE_SIZE: usize = 1024 * 1024 * 1024;
+            let config = config
+                .with_default_max_message_size(MAX_DECODE_SIZE)
+                .with_default_element_memory_limit(MAX_DECODE_SIZE);
+            Self(generated::ValidatorServiceClient::<T>::new(inner, config))
         }
 
         pub async fn get_block_header_info(
@@ -1127,11 +1157,13 @@ pub mod mainchain {
             block_hash: BlockHash,
         ) -> Result<Option<BlockHeaderInfo>, super::Error> {
             let request = generated::GetBlockHeaderInfoRequest {
-                block_hash: Some(ReverseHex::encode(&block_hash)),
+                block_hash: buffa::MessageField::some(ReverseHex::encode(
+                    &block_hash,
+                )),
                 max_ancestors: Some(0),
             };
             let generated::GetBlockHeaderInfoResponse { header_infos } =
-                self.0.get_block_header_info(request).await?.into_inner();
+                self.0.get_block_header_info(request).await?.into_owned();
             let Some(header_info) = header_infos.first() else {
                 return Ok(None);
             };
@@ -1145,11 +1177,13 @@ pub mod mainchain {
             max_ancestors: u32,
         ) -> Result<Option<NonEmpty<BlockHeaderInfo>>, super::Error> {
             let request = generated::GetBlockHeaderInfoRequest {
-                block_hash: Some(ReverseHex::encode(&block_hash)),
+                block_hash: buffa::MessageField::some(ReverseHex::encode(
+                    &block_hash,
+                )),
                 max_ancestors: Some(max_ancestors),
             };
             let generated::GetBlockHeaderInfoResponse { header_infos } =
-                self.0.get_block_header_info(request).await?.into_inner();
+                self.0.get_block_header_info(request).await?.into_owned();
             let Some(header_infos) = NonEmpty::from_vec(header_infos) else {
                 return Ok(None);
             };
@@ -1179,12 +1213,14 @@ pub mod mainchain {
         ) -> Result<Option<NonEmpty<(BlockHeaderInfo, BlockInfo)>>, super::Error>
         {
             let request = generated::GetBlockInfoRequest {
-                block_hash: Some(ReverseHex::encode(&block_hash)),
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
+                block_hash: buffa::MessageField::some(ReverseHex::encode(
+                    &block_hash,
+                )),
+                sidechain_id: super::wrap_u32(THIS_SIDECHAIN as u32),
                 max_ancestors: Some(max_ancestors),
             };
             let generated::GetBlockInfoResponse { infos } =
-                self.0.get_block_info(request).await?.into_inner();
+                self.0.get_block_info(request).await?.into_owned();
             let Some(infos) = NonEmpty::from_vec(infos) else {
                 return Ok(None);
             };
@@ -1220,15 +1256,17 @@ pub mod mainchain {
             super::Error,
         > {
             let request = generated::GetBmmHStarCommitmentRequest {
-                block_hash: Some(ReverseHex::encode(&block_hash)),
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
+                block_hash: buffa::MessageField::some(ReverseHex::encode(
+                    &block_hash,
+                )),
+                sidechain_id: super::wrap_u32(THIS_SIDECHAIN as u32),
                 max_ancestors: Some(max_ancestors),
             };
             let generated::GetBmmHStarCommitmentResponse { result } = self
                 .0
                 .get_bmm_h_star_commitment(request)
                 .await?
-                .into_inner();
+                .into_owned();
             let Some(result) = result else {
                 return Err(super::Error::missing_field::<
                     generated::GetBmmHStarCommitmentResponse,
@@ -1244,16 +1282,18 @@ pub mod mainchain {
             let generated::GetChainInfoResponse {
                 network,
                 bip300_constants: _,
-            } = self.0.get_chain_info(request).await?.into_inner();
-            let network = generated::Network::try_from(network)
-                .map_err(|_| super::Error::UnknownEnumTag {
-                    field_name: "network".to_owned(),
-                    message_name:
-                        <generated::GetChainInfoResponse as prost::Name>::NAME
-                            .to_owned(),
-                    tag: network,
-                })?
-                .decode::<generated::GetChainInfoResponse>("network")?;
+            } = self.0.get_chain_info(request).await?.into_owned();
+            let network = match network {
+                buffa::EnumValue::Known(network) => network,
+                buffa::EnumValue::Unknown(tag) => {
+                    return Err(super::Error::UnknownEnumTag {
+                        field_name: "network".to_owned(),
+                        message_name: <generated::GetChainInfoResponse as buffa::MessageName>::NAME.to_owned(),
+                        tag,
+                    });
+                }
+            }
+            .decode::<generated::GetChainInfoResponse>("network")?;
             Ok(ChainInfo { network })
         }
 
@@ -1262,12 +1302,14 @@ pub mod mainchain {
         ) -> Result<BlockHeaderInfo, super::Error> {
             let request = generated::GetChainTipRequest {};
             let generated::GetChainTipResponse { block_header_info } =
-                self.0.get_chain_tip(request).await?.into_inner();
-            let Some(block_header_info) = block_header_info else {
-                return Err(super::Error::missing_field::<
-                    generated::GetChainTipResponse,
-                >("block_header_info"));
-            };
+                self.0.get_chain_tip(request).await?.into_owned();
+            let block_header_info = block_header_info.into_option().ok_or_else(
+                || {
+                    super::Error::missing_field::<
+                        generated::GetChainTipResponse,
+                    >("block_header_info")
+                },
+            )?;
             (&block_header_info).try_into()
         }
 
@@ -1277,16 +1319,21 @@ pub mod mainchain {
             end_block_hash: BlockHash,
         ) -> Result<TwoWayPegData, super::Error> {
             let request = generated::GetTwoWayPegDataRequest {
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
-                start_block_hash: start_block_hash.map(|start_block_hash| {
-                    ReverseHex::encode(&start_block_hash)
-                }),
-                end_block_hash: Some(ReverseHex::encode(&end_block_hash)),
+                sidechain_id: super::wrap_u32(THIS_SIDECHAIN as u32),
+                start_block_hash: start_block_hash
+                    .map(|start_block_hash| {
+                        ReverseHex::encode(&start_block_hash)
+                    })
+                    .map(buffa::MessageField::some)
+                    .unwrap_or_default(),
+                end_block_hash: buffa::MessageField::some(ReverseHex::encode(
+                    &end_block_hash,
+                )),
             };
             self.0
                 .get_two_way_peg_data(request)
                 .await?
-                .into_inner()
+                .into_owned()
                 .try_into()
         }
 
@@ -1295,36 +1342,43 @@ pub mod mainchain {
         ) -> Result<BoxStream<'static, Result<Event, super::Error>>, super::Error>
         {
             let request = generated::SubscribeEventsRequest {
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
+                sidechain_id: super::wrap_u32(THIS_SIDECHAIN as u32),
             };
-            let event_stream =
-                self.0.subscribe_events(request).await?.into_inner();
-            let event_stream = event_stream
-                .map(|event_res| match event_res {
-                    Ok(event) => event.try_into(),
-                    Err(err) => Err(err.into()),
-                })
-                .boxed();
+            let event_stream = self.0.subscribe_events(request).await?;
+            let event_stream = futures::stream::unfold(
+                (event_stream, false),
+                |(mut event_stream, terminated)| async move {
+                    if terminated {
+                        return None;
+                    }
+                    match event_stream.message().await {
+                        Ok(Some(event)) => Some((
+                            Event::try_from(event.to_owned_message()),
+                            (event_stream, false),
+                        )),
+                        Ok(None) => None,
+                        Err(err) => Some((
+                            Err(super::Error::from(err)),
+                            (event_stream, true),
+                        )),
+                    }
+                },
+            )
+            .boxed();
             Ok(event_stream)
         }
     }
 
-    #[derive(Clone, Debug)]
+    #[derive(Clone)]
     #[repr(transparent)]
-    pub struct WalletClient<T>(
-        pub generated::wallet_service_client::WalletServiceClient<T>,
-    );
+    pub struct WalletClient<T>(pub generated::WalletServiceClient<T>);
 
     impl<T> WalletClient<T>
     where
         T: super::Transport,
     {
-        pub fn new(inner: T) -> Self {
-            Self(
-                generated::wallet_service_client::WalletServiceClient::<T>::new(
-                    inner,
-                ),
-            )
+        pub fn new(inner: T, config: connectrpc::client::ClientConfig) -> Self {
+            Self(generated::WalletServiceClient::<T>::new(inner, config))
         }
 
         pub async fn create_bmm_critical_data_tx(
@@ -1335,17 +1389,21 @@ pub mod mainchain {
             prev_bytes: BlockHash,
         ) -> Result<Txid, super::Error> {
             let request = generated::CreateBmmCriticalDataTransactionRequest {
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
-                value_sats: Some(value_sats),
-                height: Some(height),
-                critical_hash: Some(ConsensusHex::encode(&critical_hash)),
-                prev_bytes: Some(ReverseHex::encode(&prev_bytes)),
+                sidechain_id: super::wrap_u32(THIS_SIDECHAIN as u32),
+                value_sats: super::wrap_u64(value_sats),
+                height: super::wrap_u32(height),
+                critical_hash: buffa::MessageField::some(ConsensusHex::encode(
+                    &critical_hash,
+                )),
+                prev_bytes: buffa::MessageField::some(ReverseHex::encode(
+                    &prev_bytes,
+                )),
             };
             let generated::CreateBmmCriticalDataTransactionResponse { txid } =
                 self.0
                     .create_bmm_critical_data_transaction(request)
                     .await?
-                    .into_inner();
+                    .into_owned();
             let txid = txid.ok_or_else(||
                 super::Error::missing_field::<generated::CreateBmmCriticalDataTransactionResponse>("txid"))?
                 .decode::<generated::CreateBmmCriticalDataTransactionResponse, _>("txid")?;
@@ -1359,16 +1417,16 @@ pub mod mainchain {
             fee_sats: u64,
         ) -> Result<Txid, super::Error> {
             let request = generated::CreateDepositTransactionRequest {
-                sidechain_id: Some(THIS_SIDECHAIN as u32),
-                address: Some(address.to_string()),
-                value_sats: Some(value_sats),
-                fee_sats: Some(fee_sats),
+                sidechain_id: super::wrap_u32(THIS_SIDECHAIN as u32),
+                address: super::wrap_string(address.to_string()),
+                value_sats: super::wrap_u64(value_sats),
+                fee_sats: super::wrap_u64(fee_sats),
             };
             let generated::CreateDepositTransactionResponse { txid } = self
                 .0
                 .create_deposit_transaction(request)
                 .await?
-                .into_inner();
+                .into_owned();
             let txid = txid
                 .ok_or_else(|| {
                     super::Error::missing_field::<
@@ -1389,7 +1447,7 @@ pub mod mainchain {
         > {
             let request = generated::CreateNewAddressRequest {};
             let generated::CreateNewAddressResponse { address } =
-                self.0.create_new_address(request).await?.into_inner();
+                self.0.create_new_address(request).await?.into_owned();
             let address = address.parse().map_err(|_| {
                 super::Error::invalid_field_value::<
                     generated::CreateNewAddressResponse,
