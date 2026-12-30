@@ -137,10 +137,7 @@ pub use watchable::Watchable;
 pub struct ErrorChain<'a>(&'a dyn std::error::Error);
 
 impl<'a> ErrorChain<'a> {
-    pub fn new<E>(err: &'a E) -> Self
-    where
-        E: std::error::Error,
-    {
+    pub fn new(err: &'a dyn std::error::Error) -> Self {
         Self(err)
     }
 }

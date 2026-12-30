@@ -190,8 +190,19 @@ async fn mainchain_tls_task(
     )
     .await?;
     let url = format!("https://localhost:{proxy_port}{PATH_PREFIX}");
-
-    tracing::info!("Checking that certificates are verified");
+    {
+        let not_valid_for_name = {
+            let expected = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            let presented =
+                rustls::pki_types::ServerName::try_from("localhost")?;
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForNameContext {
+                    expected: expected.into(),
+                    presented: vec![format!("{presented:?}")],
+                },
+            )
+        };
+    }
     let () = expect_startup_failure(
         &bin_paths,
         &base_dir.join("thunder-untrusting"),
@@ -201,14 +212,27 @@ async fn mainchain_tls_task(
     )
     .await?;
     // The certificate is for `localhost`
-    let () = expect_startup_failure(
-        &bin_paths,
-        &base_dir.join("thunder-wrong-name"),
-        format!("https://127.0.0.1:{proxy_port}{PATH_PREFIX}"),
-        Some(&ca_cert),
-        "NotValidForName",
-    )
-    .await?;
+    {
+        let not_valid_for_name = {
+            let expected = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            let presented =
+                rustls::pki_types::ServerName::try_from("localhost")?;
+            rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForNameContext {
+                    expected: expected.into(),
+                    presented: vec![format!("{presented:?}")],
+                },
+            )
+        };
+        let () = expect_startup_failure(
+            &bin_paths,
+            &base_dir.join("thunder-wrong-name"),
+            format!("https://127.0.0.1:{proxy_port}{PATH_PREFIX}"),
+            Some(&ca_cert),
+            &not_valid_for_name.to_string(),
+        )
+        .await?;
+    }
     let () = expect_startup_failure(
         &bin_paths,
         &base_dir.join("thunder-plain"),

@@ -59,7 +59,7 @@ struct ContextMut<'a, Transport> {
     mainchain: &'a mut ValidatorClient<Transport>,
 }
 
-struct MainchainTask<Transport = tonic::transport::Channel> {
+struct MainchainTask<Transport = connectrpc::client::SharedHttp2Connection> {
     env: sneed::Env<heed::WithoutTls>,
     archive: Archive,
     mainchain: ValidatorClient<Transport>,
@@ -573,8 +573,6 @@ impl MainchainTaskHandle {
     ) -> (Self, mpsc::UnboundedReceiver<MainchainBlockEvent>)
     where
         Transport: proto::Transport + Send + 'static,
-        <Transport as tonic::client::GrpcService<tonic::body::Body>>::Future:
-            Send,
     {
         let (request_tx, request_rx) = mpsc::unbounded();
         let (event_tx, event_rx) = mpsc::unbounded();

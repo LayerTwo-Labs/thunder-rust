@@ -6,6 +6,10 @@ use std::{
     sync::Arc,
 };
 
+use connectrpc_health::{
+    HealthClient,
+    wire::{HealthCheckRequest, ServingStatus},
+};
 use fallible_iterator::FallibleIterator as _;
 use futures::StreamExt;
 use parking_lot::RwLock;
@@ -20,10 +24,9 @@ use thunder::{
         proto::mainchain::{
             self,
             generated::{
-                GetChainTipRequest, block_producer_service_server,
-                mining_service_server,
-                validator_service_client::ValidatorServiceClient,
-                validator_service_server, wallet_service_server,
+                BLOCK_PRODUCER_SERVICE_SERVICE_NAME, GetChainTipRequest,
+                MINING_SERVICE_SERVICE_NAME, VALIDATOR_SERVICE_SERVICE_NAME,
+                ValidatorServiceClient, WALLET_SERVICE_SERVICE_NAME,
             },
         },
     },
@@ -31,10 +34,6 @@ use thunder::{
 };
 use tokio::{spawn, sync::RwLock as TokioRwLock, task::JoinHandle};
 use tokio_util::task::LocalPoolHandle;
-use tonic_health::{
-    ServingStatus,
-    pb::{HealthCheckRequest, health_client::HealthClient},
-};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -45,7 +44,7 @@ pub enum Error {
     #[error("io error")]
     Io(#[from] std::io::Error),
     #[error("Invalid mainchain gRPC TLS config")]
-    MainchainTls(#[source] tonic::transport::Error),
+    MainchainTls(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
     #[error("miner error")]
     Miner(#[from] miner::Error),
     #[error("node error")]
@@ -59,7 +58,7 @@ pub enum Error {
     #[error("Unable to verify existence of CUSF mainchain service(s) at {url}")]
     VerifyMainchainServices {
         url: Box<url::Url>,
-        source: Box<tonic::Status>,
+        source: Box<connectrpc::ConnectError>,
     },
     #[error("wallet error")]
     Wallet(#[from] wallet::Error),
@@ -166,9 +165,96 @@ pub struct Config {
     pub wallet_dir: PathBuf,
 }
 
+fn mainchain_transport_error(
+    err: Box<dyn std::error::Error + Send + Sync + '_>,
+) -> connectrpc::ConnectError {
+    connectrpc::ConnectError::unavailable(format!(
+        "mainchain transport error: {:#}",
+        thunder::util::ErrorChain::new(err.as_ref())
+    ))
+}
+
 /// Connection to the mainchain node
-pub type MainchainTransport =
-    crate::path_prefix::PathPrefix<tonic::transport::Channel>;
+pub type MainchainTransport = connectrpc::client::ServiceTransport<
+    tower::util::MapErr<
+        tower::limit::ConcurrencyLimit<
+            connectrpc::client::SharedHttp2Connection,
+        >,
+        for<'a> fn(
+            Box<dyn std::error::Error + Send + Sync + 'a>,
+        ) -> connectrpc::ConnectError,
+    >,
+>;
+
+fn mainchain_connection(
+    config: &Config,
+    uri: &http::Uri,
+) -> Result<connectrpc::client::Http2Connection, Error> {
+    if config.mainchain_grpc_url.scheme() != "https" {
+        return Ok(connectrpc::client::Http2Connection::lazy_plaintext(
+            uri.clone(),
+        ));
+    }
+    use rustls::pki_types::pem::PemObject as _;
+
+    let mut roots = rustls::RootCertStore::from_iter(
+        webpki_roots::TLS_SERVER_ROOTS.iter().cloned(),
+    );
+    if let Some(path) = &config.mainchain_grpc_ca_cert {
+        let pem = std::fs::read(path)?;
+        let ca = rustls::pki_types::CertificateDer::from_pem_slice(&pem)
+            .map_err(|err| Error::MainchainTls(Box::new(err)))?;
+        roots
+            .add(ca)
+            .map_err(|err| Error::MainchainTls(Box::new(err)))?;
+    }
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|err| Error::MainchainTls(Box::new(err)))?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
+    Ok(connectrpc::client::Http2Connection::lazy_tls(
+        uri.clone(),
+        Arc::new(tls),
+    ))
+}
+
+fn mainchain_client_config(
+    config: &Config,
+) -> Result<(MainchainTransport, connectrpc::client::ClientConfig), Error> {
+    use tower::ServiceExt as _;
+
+    let uri: http::Uri = config
+        .mainchain_grpc_url
+        .as_str()
+        .parse()
+        .expect("mainchain URL is a valid HTTP URI");
+    let connection = mainchain_connection(config, &uri)?;
+    let transport = connectrpc::client::ServiceTransport::new(
+        tower::ServiceBuilder::new()
+            .concurrency_limit(256)
+            .service(connection.shared(256))
+            .map_err(
+                mainchain_transport_error
+                    as for<'a> fn(
+                        Box<dyn std::error::Error + Send + Sync + 'a>,
+                    )
+                        -> connectrpc::ConnectError,
+            ),
+    );
+    let client_config = connectrpc::client::ClientConfig::new(uri)
+        .with_protocol(connectrpc::Protocol::Grpc);
+    Ok((transport, client_config))
+}
+
+struct MainchainClients {
+    block_producer: Option<mainchain::BlockProducerClient<MainchainTransport>>,
+    mining: Option<mainchain::MiningClient<MainchainTransport>>,
+    validator: mainchain::ValidatorClient<MainchainTransport>,
+    wallet: Option<mainchain::WalletClient<MainchainTransport>>,
+}
 
 #[derive(Clone)]
 pub struct App {
@@ -209,31 +295,34 @@ impl App {
     }
 
     async fn check_status_serving(
-        client: &mut HealthClient<MainchainTransport>,
+        client: &HealthClient<MainchainTransport>,
         service_name: &str,
-    ) -> Result<bool, tonic::Status> {
+    ) -> Result<bool, connectrpc::ConnectError> {
         match client
             .check(HealthCheckRequest {
                 service: service_name.to_string(),
+                ..Default::default()
             })
             .await
         {
             Ok(res) => {
-                let expected_status = ServingStatus::Serving;
-                let status = res.into_inner().status;
+                let expected_status = ServingStatus::SERVING;
+                let status = res.view().status;
 
-                let as_expected = status == expected_status as i32;
+                let as_expected = status == expected_status;
                 if !as_expected {
                     tracing::warn!(
-                        "Expected status {} for {}, got {}",
-                        expected_status,
+                        ?expected_status,
+                        ?status,
                         service_name,
-                        status
+                        "Unexpected mainchain health status"
                     );
                 }
                 Ok(as_expected)
             }
-            Err(status) if status.code() == tonic::Code::NotFound => Ok(false),
+            Err(status) if status.code == connectrpc::ErrorCode::NotFound => {
+                Ok(false)
+            }
             Err(e) => Err(e),
         }
     }
@@ -242,22 +331,21 @@ impl App {
     /// service is unavailable.
     async fn check_proto_support(
         transport: MainchainTransport,
-    ) -> Result<ProtoSupport, tonic::Status> {
-        let mut client = HealthClient::new(transport.clone());
+        config: connectrpc::client::ClientConfig,
+    ) -> Result<ProtoSupport, connectrpc::ConnectError> {
+        let client = HealthClient::new(transport.clone(), config.clone());
 
-        let block_producer_service_name =
-            block_producer_service_server::SERVICE_NAME;
-        let mining_service_name = mining_service_server::SERVICE_NAME;
-        let validator_service_name = validator_service_server::SERVICE_NAME;
-        let wallet_service_name = wallet_service_server::SERVICE_NAME;
+        let block_producer_service_name = BLOCK_PRODUCER_SERVICE_SERVICE_NAME;
+        let mining_service_name = MINING_SERVICE_SERVICE_NAME;
+        let validator_service_name = VALIDATOR_SERVICE_SERVICE_NAME;
+        let wallet_service_name = WALLET_SERVICE_SERVICE_NAME;
 
         // The validator service MUST exist. We therefore error out here directly.
-        match Self::check_status_serving(&mut client, validator_service_name)
-            .await
+        match Self::check_status_serving(&client, validator_service_name).await
         {
             Ok(true) => (),
             Ok(false) => {
-                return Err(tonic::Status::aborted(format!(
+                return Err(connectrpc::ConnectError::aborted(format!(
                     "{validator_service_name} is not supported in mainchain client",
                 )));
             }
@@ -267,7 +355,7 @@ impl App {
                 tracing::warn!(
                     "Mainchain health service unavailable ({health_err}), calling {validator_service_name} directly"
                 );
-                let _tip = ValidatorServiceClient::new(transport)
+                let _tip = ValidatorServiceClient::new(transport, config)
                     .get_chain_tip(GetChainTipRequest {})
                     .await?;
                 tracing::info!(
@@ -285,17 +373,13 @@ impl App {
         tracing::info!("Verified existence of {}", validator_service_name);
 
         // The block producer, mining and wallet services are optional.
-        let has_block_producer_service = Self::check_status_serving(
-            &mut client,
-            block_producer_service_name,
-        )
-        .await?;
+        let has_block_producer_service =
+            Self::check_status_serving(&client, block_producer_service_name)
+                .await?;
         let has_mining_service =
-            Self::check_status_serving(&mut client, mining_service_name)
-                .await?;
+            Self::check_status_serving(&client, mining_service_name).await?;
         let has_wallet_service =
-            Self::check_status_serving(&mut client, wallet_service_name)
-                .await?;
+            Self::check_status_serving(&client, wallet_service_name).await?;
 
         tracing::info!(
             %has_block_producer_service,
@@ -312,6 +396,59 @@ impl App {
             wallet: has_wallet_service,
         };
         Ok(res)
+    }
+
+    fn new_mainchain_clients(
+        runtime: &tokio::runtime::Runtime,
+        url: &url::Url,
+        transport: MainchainTransport,
+        client_config: connectrpc::client::ClientConfig,
+    ) -> Result<MainchainClients, Error> {
+        let ProtoSupport {
+            block_producer,
+            miner,
+            wallet,
+        } = runtime
+            .block_on(Self::check_proto_support(
+                transport.clone(),
+                client_config.clone(),
+            ))
+            .map_err(|err| Error::VerifyMainchainServices {
+                url: Box::new(url.to_owned()),
+                source: Box::new(err),
+            })?;
+        let mining_client = if miner {
+            Some(mainchain::MiningClient::new(
+                transport.clone(),
+                client_config.clone(),
+            ))
+        } else {
+            None
+        };
+        let wallet_client = if wallet {
+            Some(mainchain::WalletClient::new(
+                transport.clone(),
+                client_config.clone(),
+            ))
+        } else {
+            None
+        };
+        let block_producer_client = if block_producer {
+            Some(mainchain::BlockProducerClient::new(
+                transport.clone(),
+                client_config.clone(),
+            ))
+        } else {
+            None
+        };
+        let validator_client =
+            mainchain::ValidatorClient::new(transport, client_config);
+        Ok(MainchainClients {
+            block_producer: block_producer_client,
+            mining: mining_client,
+            validator: validator_client,
+            wallet: wallet_client,
+        })
     }
 
     pub fn new(
@@ -336,72 +473,20 @@ impl App {
             config.mainchain_grpc_url
         );
         let rt_guard = runtime.enter();
-        let mut endpoint = tonic::transport::channel::Channel::from_shared(
-            format!("{}", config.mainchain_grpc_url),
-        )
-        .unwrap()
-        .concurrency_limit(256);
-        if config.mainchain_grpc_url.scheme() == "https" {
-            let mut tls =
-                tonic::transport::ClientTlsConfig::new().with_webpki_roots();
-            if let Some(path) = &config.mainchain_grpc_ca_cert {
-                tls = tls.ca_certificate(
-                    tonic::transport::Certificate::from_pem(std::fs::read(
-                        path,
-                    )?),
-                );
-            }
-            endpoint = endpoint.tls_config(tls).map_err(Error::MainchainTls)?;
-        }
-        let transport = crate::path_prefix::PathPrefix::new(
-            endpoint.connect_lazy(),
-            config.mainchain_grpc_url.path(),
-        );
-        let (
-            cusf_mainchain,
-            cusf_mainchain_miner,
-            cusf_mainchain_wallet,
-            cusf_mainchain_block_producer,
-        ) = {
-            let ProtoSupport {
-                block_producer,
-                miner,
-                wallet,
-            } = runtime
-                .block_on(Self::check_proto_support(transport.clone()))
-                .map_err(|err| Error::VerifyMainchainServices {
-                    url: Box::new(config.mainchain_grpc_url.clone()),
-                    source: Box::new(err),
-                })?;
-            let mining_client = if miner {
-                Some(mainchain::MiningClient::new(transport.clone()))
-            } else {
-                None
-            };
-            let wallet_client = if wallet {
-                Some(mainchain::WalletClient::new(transport.clone()))
-            } else {
-                None
-            };
-            let block_producer_client = if block_producer {
-                Some(mainchain::BlockProducerClient::new(transport.clone()))
-            } else {
-                None
-            };
-            let validator_client = mainchain::ValidatorClient::new(transport);
-            (
-                validator_client,
-                mining_client,
-                wallet_client,
-                block_producer_client,
-            )
-        };
-        let miner = cusf_mainchain_wallet
+        let (transport, client_config) = mainchain_client_config(&config)?;
+        let mainchain_clients = Self::new_mainchain_clients(
+            &runtime,
+            &config.mainchain_grpc_url,
+            transport,
+            client_config,
+        )?;
+        let miner = mainchain_clients
+            .wallet
             .clone()
             .map(|wallet| {
                 Miner::new(
-                    cusf_mainchain.clone(),
-                    cusf_mainchain_miner.clone(),
+                    mainchain_clients.validator.clone(),
+                    mainchain_clients.mining.clone(),
                     wallet,
                 )
             })
@@ -418,8 +503,8 @@ impl App {
                 network: config.network,
                 server_names: config.server_names,
             },
-            cusf_mainchain,
-            cusf_mainchain_block_producer,
+            mainchain_clients.validator,
+            mainchain_clients.block_producer,
             &mut rng,
             &runtime,
             fatal_error_tx.clone(),

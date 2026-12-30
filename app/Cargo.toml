@@ -11,6 +11,8 @@ anyhow = { workspace = true }
 bincode = { workspace = true }
 bitcoin = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
+connectrpc = { workspace = true, features = ["client-tls", "json"] }
+connectrpc-health = { workspace = true, features = ["client"] }
 const-hex = { workspace = true }
 dirs = { workspace = true }
 fallible-iterator = { workspace = true }
@@ -22,6 +24,7 @@ mimalloc = { workspace = true, features = ["v3"] }
 parking_lot = { workspace = true }
 poll-promise = { workspace = true, features = ["tokio"] }
 rand = { workspace = true, features = ["thread_rng"] }
+rustls = { workspace = true, features = ["ring"] }
 rustreexo = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 shlex = { workspace = true }
@@ -32,10 +35,8 @@ thunder_app_cli = { path = "../cli" }
 thunder_app_rpc_api = { path = "../rpc-api" }
 tiny-bip39 = { workspace = true }
 tokio-util = { workspace = true, features = ["rt"] }
-tonic = { workspace = true, features = ["tls-ring", "tls-webpki-roots"] }
-tonic-health = { workspace = true }
 # needs to line up with jsonrpsee tower version...
-tower = { workspace = true }
+tower = { workspace = true, features = ["limit"] }
 tower-http = { workspace = true, features = ["cors", "request-id", "trace"] }
 tracing = { workspace = true }
 tracing-appender = { workspace = true }
@@ -43,6 +44,7 @@ tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
 url = { workspace = true }
 utoipa = { workspace = true }
 uuid = { workspace = true }
+webpki-roots = { workspace = true }
 
 [dependencies.eframe]
 workspace = true
