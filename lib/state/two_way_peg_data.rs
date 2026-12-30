@@ -1764,6 +1764,65 @@ mod test {
         Ok(())
     }
 
+    // only bundles this sidechain built are listed, with their creation
+    // height and latest status; a bundle the mainchain announced is not
+    #[test]
+    fn known_withdrawal_bundles_lists_built_bundles_only() -> anyhow::Result<()>
+    {
+        let (_temp_dir, env, state) =
+            fresh_state("known_withdrawal_bundles_lists_built_bundles_only")?;
+        let mut rwtxn = env.write_txn()?;
+        state
+            .height
+            .put(&mut rwtxn, &(), &WITHDRAWAL_BUNDLE_FAILURE_GAP)?;
+        let withdrawal_outpoint = OutPoint::Regular {
+            txid: Txid::from([1; 32]),
+            vout: 0,
+        };
+        insert_utxo(
+            &state,
+            &mut rwtxn,
+            withdrawal_outpoint,
+            &withdrawal_output(regtest_p2wpkh_address(1)),
+        )?;
+        maybe_create_withdrawal_bundle(&state, &mut rwtxn)?;
+        let m6id = state
+            .pending_withdrawal_bundle
+            .try_get(&rwtxn, &())?
+            .unwrap();
+        let submitted_height = WITHDRAWAL_BUNDLE_FAILURE_GAP + 2;
+        connect_withdrawal_bundle_submitted(
+            &state,
+            &mut rwtxn,
+            submitted_height,
+            &bitcoin::BlockHash::from_byte_array([9; 32]),
+            m6id,
+        )?;
+        let foreign = M6id(bitcoin::Txid::from_byte_array([7; 32]));
+        connect_withdrawal_bundle_submitted(
+            &state,
+            &mut rwtxn,
+            submitted_height,
+            &bitcoin::BlockHash::from_byte_array([9; 32]),
+            foreign,
+        )?;
+        let known = state.known_withdrawal_bundles(&rwtxn)?;
+        anyhow::ensure!(known.len() == 1);
+        let listed = &known[0];
+        anyhow::ensure!(listed.m6id == m6id);
+        anyhow::ensure!(
+            listed
+                .bundle
+                .spend_utxos()
+                .contains_key(&withdrawal_outpoint)
+        );
+        anyhow::ensure!(listed.height_created == WITHDRAWAL_BUNDLE_FAILURE_GAP);
+        anyhow::ensure!(listed.status == WithdrawalBundleStatus::Submitted);
+        anyhow::ensure!(listed.status_height == submitted_height);
+        rwtxn.commit()?;
+        Ok(())
+    }
+
     // a stale pending bundle is dropped while connecting 2WPD; its
     // outputs are recreated and can be included in the fresh bundle
     // constructed after the block's txs
