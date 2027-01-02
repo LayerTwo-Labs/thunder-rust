@@ -17,6 +17,7 @@ use crate::{
     ibd::{
         ibd_trial, reorg_across_deposit_trial, reorg_across_peg_history_trial,
     },
+    invalidated_transfer::invalidated_transfer_trial,
     mainchain_tls::mainchain_tls_trial,
     setup::{Init, PostSetup},
     unknown_withdrawal::unknown_withdrawal_trial,
@@ -185,6 +186,11 @@ pub fn tests(
             failure_collector.clone(),
         ),
         deposit_withdraw_roundtrip_trial(
+            bin_paths.clone(),
+            file_registry.clone(),
+            failure_collector.clone(),
+        ),
+        invalidated_transfer_trial(
             bin_paths.clone(),
             file_registry.clone(),
             failure_collector.clone(),
