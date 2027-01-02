@@ -116,6 +116,14 @@ fn update_wallet(
         .collect();
     wallet.put_utxos(&coinbase_heights, &deposit_main_heights, &utxos)?;
     wallet.spend_utxos(&spent)?;
+    // A disconnected block or a failed bundle removes a state UTXO without
+    // an STXO, so `spend_utxos` does not move it.
+    let removed_outpoints: Vec<_> = wallet
+        .get_utxos()?
+        .into_keys()
+        .filter(|outpoint| !utxos.contains_key(outpoint))
+        .collect();
+    wallet.delete_utxos(&removed_outpoints)?;
 
     tracing::debug!("finished wallet update");
     Ok(())
